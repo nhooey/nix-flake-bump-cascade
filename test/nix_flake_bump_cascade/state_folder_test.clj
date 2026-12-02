@@ -27,11 +27,15 @@
   (is (= "/r/.checks" (state-folder/checks-dir "/r")))
   (is (not= (state-folder/checks-dir "/r") (:dir (state-folder/run-files "/r" "checks")))))
 
-;; Child processes, each a babashka with the source on its class path, that
-;; die with the test runner where they can, and are killed when a test ends.
+;; Child processes, each a babashka running a script under
+;; test/resources/children/ with the source on its class path, that die
+;; with the test runner where they can, and are killed when a test ends.
 
-(defn- start [code]
-  (let [child (process/process ["bb" "-cp" "src" "-e" code] {:err :inherit :shutdown process/destroy-tree})]
+(defn- start
+  "Starts the child script `script` with the arguments `args`."
+  [script & args]
+  (let [child (process/process (into ["bb" "-cp" "src" (str (fs/path "test" "resources" "children" script))] (map str args))
+                               {:err :inherit :shutdown process/destroy-tree})]
     (assoc child :reader (io/reader (:out child)))))
 
 (defn- next-line
@@ -79,9 +83,7 @@
         (fs/delete (:run-json files))))))
 
 (defn- run-lock-holder [dir]
-  (start (str "(require '[nix-flake-bump-cascade.state-folder :as s])"
-              "(s/with-run-lock (s/run-files " (pr-str (str dir)) " \"run\") {:command \"run\"}"
-              "  #(do (println \"held\") (flush) (Thread/sleep 60000)))")))
+  (start "hold-run-lock.clj" dir "run"))
 
 (deftest the-run-lock-is-free-once-its-run-ends
   (fs/with-temp-dir [dir {}]
@@ -101,6 +103,29 @@
           (is (fs/exists? (:run-json files)))
           (is (nil? (state-folder/live-run files))))
         (is (= :ran (state-folder/with-run-lock files {} (constantly :ran))))))))
+
+(deftest a-probe-holding-the-run-lock-for-a-moment-is-no-run
+  (fs/with-temp-dir [dir {}]
+    (let [files (state-folder/run-files (str dir) "run")
+          release (str (fs/path dir "release"))]
+      (fs/create-dirs (:dir files))
+      (spit release "")
+      ;; Another process's `live-run`, holding the lock to test it until
+      ;; this one has found it held and looked for a run, and ending
+      ;; before this one pauses to try the lock again.
+      (with-children [[probe] [(start "hold-lock-file.clj" (:run-lock files) release)]]
+        (is (= "held" (next-line probe)))
+        (let [details @#'state-folder/live-details
+              looked (atom 0)]
+          (is (nil? (with-redefs-fn {#'state-folder/live-details (fn [run-json]
+                                                                    (swap! looked inc)
+                                                                    (fs/delete-if-exists release)
+                                                                    (deref probe 10000 nil)
+                                                                    (details run-json))}
+                      #(state-folder/live-run files))))
+          (testing "it found the lock held once, and free when it tried again"
+            (is (= 1 @looked))
+            (is (= 0 (:exit (deref probe 10000 nil))))))))))
 
 (deftest check-slots-bound-the-checks-under-a-state-root
   (fs/with-temp-dir [dir {}]
@@ -131,6 +156,54 @@
         (is (nil? (state-folder/take-check-slot! other 1)))
         (finally (state-folder/release-check-slot! a))))))
 
+(deftest a-slot-folder-that-is-a-link-is-counted-through-it
+  (fs/with-temp-dir [dir {}]
+    (let [real (str (fs/path dir "real-checks"))
+          checks (str (fs/path dir ".checks"))
+          _ (fs/create-dirs real)
+          _ (fs/create-sym-link checks real)
+          a (state-folder/take-check-slot! real 1)]
+      (try
+        (is (some? a))
+        (is (nil? (state-folder/take-check-slot! checks 1)))
+        (finally (state-folder/release-check-slot! a))))))
+
+(defn- slot-file-channel
+  "A channel on `path` of its own, outside the state folder's registry."
+  ^java.nio.channels.FileChannel [path]
+  (java.nio.channels.FileChannel/open
+   (fs/path path)
+   ^"[Ljava.nio.file.OpenOption;"
+   (into-array java.nio.file.OpenOption [java.nio.file.StandardOpenOption/CREATE java.nio.file.StandardOpenOption/WRITE])))
+
+(deftest a-lock-attempt-that-fails-closes-its-channel
+  (fs/with-temp-dir [dir {}]
+    (let [checks (str (fs/path dir ".checks"))
+          seen (atom nil)]
+      (is (thrown? java.io.IOException
+                   (with-redefs [state-folder/lock-attempt (fn [ch] (reset! seen ch) (throw (java.io.IOException. "no lock")))]
+                     (state-folder/take-check-slot! checks 1))))
+      (is (some? @seen))
+      (is (not (.isOpen ^java.nio.channels.FileChannel @seen))))))
+
+(deftest a-lock-this-process-holds-outside-the-registry-is-kept
+  (fs/with-temp-dir [dir {}]
+    (let [checks (str (fs/path dir ".checks"))
+          _ (fs/create-dirs checks)
+          own (slot-file-channel (fs/path checks "slot-1.lock"))
+          before (state-folder/leaked-channels)]
+      (try
+        (is (some? (.tryLock own)))
+        (is (thrown? clojure.lang.ExceptionInfo (state-folder/take-check-slot! checks 1)))
+        (testing "the channel the JVM refused a second lock on stays open, so closing it can't free the first"
+          (is (= (inc before) (state-folder/leaked-channels)))
+          (is (.isOpen ^java.nio.channels.FileChannel (peek @@#'state-folder/leaked))))
+        (testing "another process still finds slot-1.lock held"
+          (with-children [[child] [(start "take-check-slot.clj" checks 1)]]
+            (is (= "ready" (next-line child)))
+            (is (= "busy" (next-line child)))))
+        (finally (.close own))))))
+
 (deftest a-failed-take-frees-the-slot
   (fs/with-temp-dir [dir {}]
     (let [checks (str (fs/path dir ".checks"))]
@@ -154,7 +227,7 @@
       (when (odd? round)
         ;; A slot a run that ended left behind, with its process id.
         (fs/create-dirs checks)
-        (spit (str (fs/path checks "slot-1.lock")) "{\"pid\":999999,\"process-start\":\"x\"}\n"))
+        (spit (str (fs/path checks "slot-1.lock")) (str (json/generate-string {:pid 999999 :process-start "x"}) "\n")))
       (let [takers (doall (repeatedly 8 #(future (state-folder/take-check-slot! checks 1))))
             taken (filter some? (map deref takers))]
         (is (= 1 (count taken)) (str "round " round))
@@ -164,13 +237,8 @@
   (fs/with-temp-dir [dir {}]
     (doseq [round (range 3)
             :let [checks (str (fs/path dir (str "round-" round)))
-                  go (str (fs/path dir (str "go-" round)))
-                  code (str "(require '[nix-flake-bump-cascade.state-folder :as s] '[babashka.fs :as fs])"
-                            "(println \"ready\") (flush)"
-                            "(while (not (fs/exists? " (pr-str go) ")) (Thread/sleep 5))"
-                            "(println (if (s/take-check-slot! " (pr-str checks) " 1) \"taken\" \"busy\")) (flush)"
-                            "(Thread/sleep 60000)")]]
-      (with-children [children (repeatedly 3 #(start code))]
+                  go (str (fs/path dir (str "go-" round)))]]
+      (with-children [children (repeatedly 3 #(start "take-check-slot.clj" checks 1 go))]
         (is (every? #(= "ready" (next-line %)) children))
         (spit go "")
         (is (= {"taken" 1 "busy" 2} (frequencies (map next-line children))) (str "round " round))))))
@@ -178,10 +246,9 @@
 (deftest a-slot-another-process-holds-counts-against-the-limit
   (fs/with-temp-dir [dir {}]
     (let [checks (str (fs/path dir ".checks"))]
-      (with-children [[child] [(start (str "(require '[nix-flake-bump-cascade.state-folder :as s])"
-                                           "(s/take-check-slot! " (pr-str checks) ")"
-                                           "(println \"held\") (flush) (Thread/sleep 60000)"))]]
-        (is (= "held" (next-line child)))
+      (with-children [[child] [(start "take-check-slot.clj" checks state-folder/machine-checks)]]
+        (is (= "ready" (next-line child)))
+        (is (= "taken" (next-line child)))
         (let [mine (state-folder/take-check-slot! checks)]
           (is (some? mine))
           (is (nil? (state-folder/take-check-slot! checks)))
@@ -197,11 +264,7 @@
     (let [checks (str (fs/path dir ".checks"))]
       ;; The holder starts a check command that outlives it, names it in
       ;; its slot, and ends.
-      (with-children [[holder] [(start (str "(require '[nix-flake-bump-cascade.state-folder :as s] '[babashka.process :as p])"
-                                            "(let [slot (s/take-check-slot! " (pr-str checks) " 1)"
-                                            "      check (p/process [\"sleep\" \"60\"])]"
-                                            "  (s/record-check-child! slot (.pid (:proc check)))"
-                                            "  (println (.pid (:proc check))) (flush))"))]]
+      (with-children [[holder] [(start "start-check-and-exit.clj" checks)]]
         (let [check-pid (parse-long (str/trim (next-line holder)))
               check (java.lang.ProcessHandle/of check-pid)]
           (try

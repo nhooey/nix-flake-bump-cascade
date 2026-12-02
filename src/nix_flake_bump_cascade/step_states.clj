@@ -50,16 +50,17 @@
   - A merge carries only when the inputs and their targets are the same.
   - A skip and its reason always carry.
   - An open pull request always carries: with the same targets the step
-    stays opened; else it runs again from its worktree, on its branch,
-    to push its amended commit to that pull request, `:pr`."
+    keeps its state, opened, failed with its kind, or between or in its
+    phases; else it runs again from its `worktree` phase, on its branch,
+    with that pull request, `:pr`, as the hint its amended commit goes
+    to."
   [record earlier step]
-  (let [same (same-targets? earlier step)
-        pull-request (select-keys record [:pr :url])]
+  (let [same (same-targets? earlier step)]
     (case (:mode record)
       :merged (when same record)
       :skipped record
-      :opened (if same record (merge fresh pull-request))
-      (when (:pr record) (merge fresh pull-request)))))
+      (when (:pr record)
+        (if same record (merge fresh (select-keys record [:pr :url])))))))
 
 (defn- carries? [record]
   (or (#{:merged :skipped} (:mode record)) (some? (:pr record))))
@@ -84,15 +85,19 @@
 (defn- advance
   "The step's record after `event`. A merge is kept whatever follows; a
   skip and a failure hold until a retry, or a failure until an adopted fix
-  commit; a retry starts the step again from its worktree. Once opened, a
-  step's phases leave it opened, and a step that knows its pull request
-  is opened again when its `pr` phase is done."
+  commit; a retry starts the step again from its `worktree` phase,
+  keeping its pull request as a hint for the rerun. Only an `opened`
+  event opens a step, and the step's pull request is the one its latest
+  `opened` event names: the fold can't tell an open pull request from a
+  closed one, and the runner's `pr` phase writes `opened` with the pull
+  request it synced or opened. Once opened, a step's phases leave it
+  opened."
   [{:keys [mode] :as record} {:keys [event status phase] :as e}]
   (let [record (note record e)]
     (cond
       (= mode :merged) record
       (= event "merged") (merge record {:mode :merged} (select-keys e [:pr :merge-commit :url]))
-      (= event "retried") fresh
+      (= event "retried") (merge fresh (select-keys record [:pr :url]))
       (= mode :skipped) record
       (= event "skipped") (merge record {:mode :skipped} (select-keys e [:reason]))
       (= event "failed") (merge (dissoc record :phase :run :reason)
@@ -106,16 +111,16 @@
                                        :done (phases-before (resume-phase record))))
                             record)
       (= mode :failed) record
+      (= event "opened") (merge (dissoc record :url) {:mode :opened} (select-keys e [:pr :commit :url]))
       (= mode :opened) record
       (and (= event "phase") (= status "started"))
       (assoc record :mode :started :phase phase :run (select-keys e [:pid :process-start]))
       (and (= event "phase") (= status "done"))
       (-> record
-          (assoc :mode (if (and (= phase "pr") (:pr record)) :opened :between))
+          (assoc :mode :between)
           (update :done conj phase)
           (dissoc :phase :run)
           (merge (select-keys e [:commit])))
-      (= event "opened") (merge record {:mode :opened} (select-keys e [:pr :commit :url]))
       :else record)))
 
 (defn- epochs
@@ -206,10 +211,12 @@
 
   Each value holds `:state`, and the facts the events gave that state:
   `:ready` and `:next-phase` for a pending step, `:phase` for a running
-  one, `:kind` and `:failed-phase` for a failed one, `:blocked-by`, `:pr`,
-  `:commit`, `:merge-commit`, `:reason`, `:worktree`, `:logs`, each
-  phase's log, and `:reuse-pr`, the open pull request a step that runs
-  again pushes its amended commit to."
+  one, `:kind` and `:failed-phase` for a failed one, `:blocked-by`, `:pr`
+  and `:url` for an opened or merged one, `:commit`, `:merge-commit`,
+  `:reason`, `:worktree`, `:logs`, each phase's log, and `:reuse-pr` for
+  a pending, running, failed or blocked one: the pull request its latest
+  `opened` event named, a hint for its branch, as the fold can't tell
+  whether that pull request is still open."
   [steps events live]
   (check-events! events)
   (let [parts (epochs events)
@@ -229,7 +236,8 @@
           (for [{:keys [id needs]} steps
                 :let [r (by-id id)
                       s (state-of id)
-                      facts (select-keys r [:pr :url :commit :merge-commit :reason :worktree :logs])]]
+                      facts (select-keys r (cond-> [:commit :merge-commit :reason :worktree :logs]
+                                             (#{"opened" "merged"} s) (conj :pr :url)))]]
             [id (merge {:state s}
                        facts
                        (when (and (:pr r) (#{"pending" "running" "failed" "blocked"} s)) {:reuse-pr (:pr r)})
