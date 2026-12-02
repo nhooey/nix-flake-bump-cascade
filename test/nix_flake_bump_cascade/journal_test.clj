@@ -12,6 +12,15 @@
 
 (def ^:private retried {:event "retried" :step "a/b~0"})
 
+(defn- cut-short
+  "`event`'s line as a writer that died partway through it leaves it: its
+  first half, with no newline."
+  [event]
+  (let [line (journal/event-line event)]
+    (subs line 0 (quot (count line) 2))))
+
+(def ^:private phase-done {:event "phase" :step "a/b~0" :phase "check" :status "done"})
+
 (deftest read-journal-reads-whole-lines
   (testing "an empty journal holds no event"
     (is (= {:events [] :cut nil :bad nil :malformed nil} (journal/read-journal ""))))
@@ -21,16 +30,16 @@
 
 (deftest read-journal-skips-a-last-line-cut-short
   (testing "a last line that lacks its newline and isn't a JSON object is cut, not bad"
-    (let [text (str (lines snapshot) "{\"event\":\"pha")]
+    (let [text (str (lines snapshot) (cut-short phase-done))]
       (is (= {:events [snapshot] :cut 2 :bad nil :malformed nil} (journal/read-journal text)))))
   (testing "a cut line the journal marks skipped no longer counts once lines follow it"
-    (let [text (str (lines snapshot) "{\"event\":\"pha\n"
+    (let [text (str (lines snapshot) (cut-short phase-done) "\n"
                     (lines {:event "skipped" :line 2 :reason "cut short"} retried))]
       (is (= {:cut nil :bad nil} (select-keys (journal/read-journal text) [:cut :bad])))
       (is (= 3 (count (:events (journal/read-journal text))))))))
 
 (deftest a-garbled-last-line-ending-in-a-newline-is-bad
-  (is (= {:cut nil :bad 2} (select-keys (journal/read-journal (str (lines snapshot) "{\"event\":\"pha\n")) [:cut :bad]))))
+  (is (= {:cut nil :bad 2} (select-keys (journal/read-journal (str (lines snapshot) (cut-short phase-done) "\n")) [:cut :bad]))))
 
 (deftest read-journal-finds-any-other-unreadable-line
   (testing "an unreadable line before the last is bad"
@@ -96,7 +105,7 @@
 (defn- cut-journal
   "Three whole lines and a fourth a writer died partway through."
   [path]
-  (spit path (str (lines snapshot retried retried) "{\"event\":\"phase\",\"st")))
+  (spit path (str (lines snapshot retried retried) (cut-short phase-done))))
 
 (deftest a-cut-line-is-marked-only-by-a-writer
   (fs/with-temp-dir [dir {}]
@@ -163,23 +172,33 @@
 (deftest a-reader-never-sees-a-line-another-process-is-writing
   (fs/with-temp-dir [dir {}]
     (let [path (str (fs/path dir "journal.jsonl"))
+          signals (str (fs/path dir "signals"))
+          lines 30
+          _ (fs/create-dirs signals)
+          signal (fn [kind i] (fs/path signals (str kind "-" i)))
           writer (process/process
-                  ["bb" "-cp" "src" "-e"
-                   (str "(require '[nix-flake-bump-cascade.journal :as j])"
-                        "(let [pad (apply str (repeat 1000000 \"x\"))]"
-                        "  (dotimes [_ 30] (j/append! " (pr-str path) " {:event \"retried\" :step \"a/b~0\" :pad pad})))")]
-                  {:err :inherit :shutdown process/destroy-tree})]
+                  ["bb" "-cp" "src" (str (fs/path "test" "resources" "children" "append-large-events.clj")) path (str lines) signals]
+                  {:err :inherit :shutdown process/destroy-tree})
+          read-once (fn [i] (let [{:keys [events cut bad]} (journal/read-events path)]
+                              {:line i :seen (count events) :cut cut :bad bad}))]
       (try
-        (let [reads (loop [reads []]
-                      (if (.isAlive ^Process (:proc writer))
-                        (let [{:keys [events cut bad]} (journal/read-events path)]
-                          (recur (conj reads {:seen (count events) :cut cut :bad bad})))
-                        reads))
-              ;; Only a read while the writer was partway through the
-              ;; journal could have seen a line half written.
-              during (filter #(< 0 (:seen %) 30) reads)]
-          (is (zero? (:exit @writer)))
-          (is (<= 3 (count during)))
-          (is (every? #(and (nil? (:cut %)) (nil? (:bad %))) during))
-          (is (= 30 (count (:events (journal/read-events path))))))
+        ;; The test lets the writer start each line, and reads the journal
+        ;; again and again until the writer says the line is written, so
+        ;; reads fall before, during and after each line's writes.
+        (let [reads (vec (mapcat (fn [i]
+                                   (spit (str (signal "go" i)) "")
+                                   (loop [reads []]
+                                     (let [reads (conj reads (read-once i))]
+                                       (if (or (fs/exists? (signal "done" i))
+                                               (not (.isAlive ^Process (:proc writer))))
+                                         reads
+                                         (recur reads)))))
+                                 (range lines)))]
+          (is (zero? (:exit (deref writer 60000 {:exit :timeout}))))
+          (is (<= lines (count reads)))
+          (testing "every read sees whole lines: those written before the line it waits on, or that line too"
+            (is (= [] (remove (fn [{:keys [line seen cut bad]}]
+                                (and (nil? cut) (nil? bad) (#{line (inc line)} seen)))
+                              reads))))
+          (is (= lines (count (:events (journal/read-events path))))))
         (finally (.destroyForcibly ^Process (:proc writer)))))))

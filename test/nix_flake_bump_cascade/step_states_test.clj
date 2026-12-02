@@ -112,7 +112,7 @@
                                                          {:event "adopted" :step "o/a~0" :commit "fix"}])]
     (is (= {:next-phase "check" :reuse-pr 4} (select-keys ((states events) "o/a~0") [:next-phase :reuse-pr])))
     (is (= {:state "opened" :pr 4}
-           (select-keys ((states (concat events (through "o/a~0" "check" "commit" "push" "pr"))) "o/a~0")
+           (select-keys ((states (concat events (through "o/a~0" "check" "commit" "push" "pr") [(opened "o/a~0" 4)])) "o/a~0")
                         [:state :pr])))))
 
 (deftest adoption-needs-a-failure
@@ -126,6 +126,48 @@
                            {:event "retried" :step "o/a~0"}]))]
     (is (= {:state "pending" :next-phase "worktree"} (select-keys (r "o/a~0") [:state :next-phase])))
     (is (nil? (get-in r ["o/a~0" :kind])))))
+
+(deftest a-retry-runs-again-to-the-same-pull-request
+  (let [events (concat before-pr (through "o/a~0" "pr") [(opened "o/a~0" 4)
+                                                         {:event "failed" :step "o/a~0" :kind "merge"}
+                                                         {:event "retried" :step "o/a~0"}])]
+    (is (= {:state "pending" :next-phase "worktree" :reuse-pr 4}
+           (select-keys ((states events) "o/a~0") [:state :next-phase :reuse-pr])))
+    (is (= {:state "opened" :pr 4}
+           (select-keys ((states (concat events (apply through "o/a~0" step-states/phases) [(opened "o/a~0" 4)])) "o/a~0")
+                        [:state :pr])))))
+
+(deftest a-retried-step-whose-pull-request-was-closed-opens-only-on-its-next-opened-event
+  ;; Pull request 4 opens, its owner closes it unmerged, and the step is
+  ;; retried: the rerun's `pr` phase opens 5, as GitHub keeps 4 closed.
+  (let [retried (concat before-pr (through "o/a~0" "pr") [(opened "o/a~0" 4)
+                                                          {:event "retried" :step "o/a~0"}])
+        rerun (concat retried (apply through "o/a~0" step-states/phases))]
+    (testing "every phase done, with no opened event since the retry: the pr phase runs again"
+      (is (= {:state "pending" :next-phase "pr" :reuse-pr 4}
+             (select-keys ((states rerun) "o/a~0") [:state :next-phase :reuse-pr]))))
+    (testing "the step's pull request is the one its latest opened event names"
+      (let [r ((states (concat rerun [(opened "o/a~0" 5)])) "o/a~0")]
+        (is (= {:state "opened" :pr 5} (select-keys r [:state :pr])))
+        (is (nil? (:reuse-pr r)))))))
+
+(deftest only-an-opened-or-merged-step-names-its-pull-request
+  (let [with-url (assoc (opened "o/a~0" 4) :url "https://forge/o/a/pull/4")
+        events (concat before-pr (through "o/a~0" "pr") [with-url])
+        pull-request #(select-keys % [:pr :url :reuse-pr])]
+    (testing "opened and merged steps name it as `:pr` and `:url`"
+      (is (= {:pr 4 :url "https://forge/o/a/pull/4"} (pull-request ((states events) "o/a~0"))))
+      (is (= {:pr 4 :url "https://forge/o/a/pull/4"}
+             (pull-request ((states (concat events [{:event "merged" :step "o/a~0" :pr 4 :merge-commit "m"}])) "o/a~0")))))
+    (testing "failed, pending and running steps give it only as the hint `:reuse-pr`"
+      (let [failed (concat events [{:event "failed" :step "o/a~0" :kind "merge"}])
+            retried (concat failed [{:event "retried" :step "o/a~0"}])]
+        (doseq [[r id] [[((states failed) "o/a~0") "failed"]
+                        [((states retried) "o/a~0") "pending"]
+                        [((states (concat retried [(phase "o/a~0" "worktree" "started")]) run-1) "o/a~0") "running"]]]
+          (is (= {:reuse-pr 4} (pull-request r)) id))))
+    (testing "a skipped step names none"
+      (is (= {} (pull-request ((states (concat events [{:event "skipped" :step "o/a~0" :reason "late"}])) "o/a~0")))))))
 
 (deftest a-skip-frees-the-steps-that-need-it
   (let [r (states [{:event "skipped" :step "o/a~0" :reason "upstream broken"}])]
@@ -179,14 +221,37 @@
 (deftest a-snapshot-with-moved-targets-runs-the-step-again
   (let [moved [(step "o/a~0" "o/a" "bump" t2) (step "o/b~0" "o/b" "bump" t2)]
         r (after moved)]
-    (testing "an open pull request: the step runs again from its worktree, to push to that pull request"
+    (testing "an open pull request: the step runs again from its `worktree` phase, with that pull request as its hint"
       (is (= {:state "pending" :next-phase "worktree" :reuse-pr 1} (select-keys (r "o/a~0") [:state :next-phase :reuse-pr])))
-      (testing "and is opened again when its pr phase is done"
+      (testing "and is opened again by its pr phase's opened event"
+        (is (= "pending" (state-of (apply after moved (apply through "o/a~0" step-states/phases)) "o/a~0")))
         (is (= {:state "opened" :pr 1}
-               (select-keys ((apply after moved (apply through "o/a~0" step-states/phases)) "o/a~0") [:state :pr])))))
+               (select-keys ((apply after moved (concat (apply through "o/a~0" step-states/phases) [(opened "o/a~0" 1)])) "o/a~0")
+                            [:state :pr])))))
     (testing "a merge doesn't carry"
       (is (= {:state "pending" :next-phase "worktree"} (select-keys (r "o/b~0") [:state :next-phase])))
       (is (nil? (get-in r ["o/b~0" :merge-commit]))))))
+
+(deftest a-step-holding-an-open-pull-request-keeps-its-state-with-the-same-targets
+  (let [steps [(step "o/a~1" "o/a" "bump" t1)]
+        carried (fn [& events]
+                  ((step-states/step-states steps (concat [(snapshot earlier) (opened "o/a~0" 1)] events [(snapshot steps)]) nil)
+                   "o/a~1"))]
+    (testing "failed stays failed, with its kind"
+      (is (= {:state "failed" :kind "merge" :reuse-pr 1}
+             (select-keys (carried {:event "failed" :step "o/a~0" :kind "merge"}) [:state :kind :reuse-pr]))))
+    (testing "a step between phases after an adopted fix goes on from where it was"
+      (is (= {:state "pending" :next-phase "push" :reuse-pr 1}
+             (select-keys (apply carried {:event "failed" :step "o/a~0" :kind "check"}
+                                 {:event "adopted" :step "o/a~0" :commit "fix"}
+                                 (through "o/a~0" "check" "commit"))
+                          [:state :next-phase :reuse-pr]))))
+    (testing "a started phase runs again, from where it was"
+      (is (= {:state "pending" :next-phase "push" :reuse-pr 1}
+             (select-keys (apply carried {:event "failed" :step "o/a~0" :kind "check"}
+                                 {:event "adopted" :step "o/a~0" :commit "fix"}
+                                 (concat (through "o/a~0" "check" "commit") [(phase "o/a~0" "push" "started")]))
+                          [:state :next-phase :reuse-pr]))))))
 
 (deftest a-branch-carries-only-within-its-repository
   (let [r (after [(step "o/x~0" "o/x" "bump" t1)])]
@@ -241,28 +306,39 @@
     (if-not to
       s
       (case kind
-        :retried model-fresh
+        ;; A retry keeps the step's pull request as a hint for the rerun;
+        ;; only an `opened` event opens the step.
+        :retried (assoc model-fresh :pr? (:pr? s))
         (:merged :opened) (assoc s' :pr? true)
         :skipped s'
         :failed (assoc s' :kind (:kind e) :failed-phase (or (:phase e) (:phase s)) :phase nil :by nil)
         :adopted (assoc s' :done (set (take-while #(not= % (if (= "update" (:kind s)) "rewrite" "check"))
                                                   step-states/phases)))
         :started (assoc s' :phase (:phase e) :by (select-keys e [:pid :process-start]))
-        :done (cond-> (assoc s' :done (conj (:done s) (:phase e)) :phase nil :by nil)
-                (and (= "pr" (:phase e)) (:pr? s)) (assoc :mode :opened))))))
+        :done (assoc s' :done (conj (:done s) (:phase e)) :phase nil :by nil)))))
 
 (defn- model-key [{:keys [repository branch]}] [(str/lower-case repository) (str/lower-case branch)])
 
 (defn- model-start
-  "A step's state as its snapshot begins, from what its key carried."
+  "A step's state as its snapshot begins, from what its key carried, by
+  the rule that a step of the new derivation keeps what the earlier step
+  of its repository and branch reached as follows. A merge is kept only
+  when their inputs and targets are equal; a skip and its reason are
+  kept whatever they are. A pull request is kept too: with equal targets
+  the step keeps its state, `opened`, `failed` or partway through its
+  phases; with moved ones the step runs again from its `worktree` phase
+  on that branch, with that pull request as its hint. Every other step
+  starts afresh."
   [carried step]
   (let [{s :state earlier :step} (carried (model-key step))
-        same (= (set (:targets earlier)) (set (:targets step)))]
+        equal-targets (= (set (:targets earlier)) (set (:targets step)))
+        merge? (= :merged (:mode s))
+        skip? (= :skipped (:mode s))
+        open-pull-request? (and (:pr? s) (not merge?))]
     (cond
-      (nil? s) model-fresh
-      (= :merged (:mode s)) (if same s model-fresh)
-      (= :skipped (:mode s)) s
-      (:pr? s) (if (and same (= :opened (:mode s))) s (assoc model-fresh :pr? true))
+      merge? (if equal-targets s model-fresh)
+      skip? s
+      open-pull-request? (if equal-targets s (assoc model-fresh :pr? true))
       :else model-fresh)))
 
 (defn- model-modes

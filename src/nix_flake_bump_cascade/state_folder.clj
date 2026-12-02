@@ -113,17 +113,36 @@
   (FileChannel/open (fs/path path) ^"[Ljava.nio.file.OpenOption;"
                     (into-array OpenOption [StandardOpenOption/CREATE StandardOpenOption/READ StandardOpenOption/WRITE])))
 
+(defonce ^:private leaked
+  (atom []))
+
+(defn leaked-channels
+  "How many channels this process keeps open because the JVM refused them
+  a lock it already held outside the registry."
+  []
+  (count @leaked))
+
+(defn- lock-attempt
+  "The lock `ch` takes, or nil while another process holds it."
+  [^FileChannel ch]
+  (.tryLock ch))
+
 (defn- try-lock
   "A channel on `key` holding its lock, or nil while another process holds
-  it. Called under the monitor, for a file this process holds no lock on;
-  the JVM finding one held here is a fault, thrown without closing the
-  channel, as closing it would free the other lock."
+  it. Called under the monitor, for a file this process holds no lock on.
+  A failed attempt closes the channel and is thrown, but the JVM finding
+  the lock held here is a fault: the channel is kept open, in `leaked`, as
+  closing it, or a cleaner closing it later, would free the other lock."
   [key]
   (let [ch (channel key)
-        locked (try (.tryLock ch)
+        locked (try (lock-attempt ch)
                     (catch IllegalStateException e
+                      (swap! leaked conj ch)
                       (throw (ex-info (str "this process already locks " key ", outside the lock registry")
-                                      {:exit 1 :lock key} e))))]
+                                      {:exit 1 :lock key} e)))
+                    (catch Throwable e
+                      (.close ch)
+                      (throw e)))]
     (if locked
       ch
       (do (.close ch) nil))))
@@ -185,14 +204,27 @@
             (do (.close ch) false)
             true)))))
 
+(def ^:private probe-pause-ms
+  "How long `live-run` waits before trying the lock again, longer than
+  another process's `live-run` holds it to test it."
+  200)
+
+(defn- live-details [run-json]
+  (let [details (parse-details (read-or-blank run-json))]
+    (when (alive? details) details)))
+
 (defn live-run
   "The live run holding the run lock in `files`: the details its
   `run.json` gives while they name a live process, else `{}`; nil when no
-  run holds the lock."
+  run holds the lock. A lock held with no live run named may be another
+  process's `live-run` testing it, so the lock is tried once more before
+  answering `{}`."
   [{:keys [run-lock run-json]}]
   (when (and (fs/exists? run-lock) (locked? run-lock))
-    (let [details (parse-details (read-or-blank run-json))]
-      (if (alive? details) details {}))))
+    (or (live-details run-json)
+        (do (Thread/sleep probe-pause-ms)
+            (when (locked? run-lock)
+              (or (live-details run-json) {}))))))
 
 (defn- write-whole! [path text]
   (let [tmp (str path "." (:pid (run-id)) ".tmp")]
@@ -213,7 +245,7 @@
               (or (take! run-lock)
                   (when (pos? tries) (Thread/sleep 20) (recur (dec tries)))))]
     (when-not key
-      (let [holder (live-run files)]
+      (let [holder (or (live-details run-json) (live-run files))]
         (throw (ex-info (str "another run" (when (:pid holder) (str ", process " (:pid holder))) ", holds " run-lock
                              ": wait for it to end")
                         {:exit 1 :pid (:pid holder) :lock run-lock}))))
@@ -263,7 +295,7 @@
          (let [probes (volatile! [])
                taken (volatile! nil)]
            (try
-             (let [slots (sort-by slot-number (filter slot-number (map str (fs/glob dir "slot-*.lock"))))
+             (let [slots (sort-by slot-number (filter slot-number (map str (fs/glob (fs/real-path dir) "slot-*.lock"))))
                    _ (run! #(vswap! probes conj (probe %)) slots)
                    free (remove :held @probes)
                    held-count (count (filter :held @probes))]

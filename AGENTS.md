@@ -66,7 +66,7 @@ The program's tests run it against a world of bare repositories with real git, a
 - **Resumable:** `run` after a stop goes on from the journal and the forge, and repeats no update, check, push or pull request that still holds.
 - **Supervised:** a stop that needs judgement exits 10, naming the step, its failure kind, its worktree and its log, and the next `run` takes the agent's fix from the worktree.
 - **No merge token:** the program merges nothing itself; it hands a list of pull requests to a configured merge command.
-- **Bounded:** at most 2 `nix flake check` runs are alive machine-wide.
+- **Bounded:** at most 2 `nix flake check` runs are alive at once across the runs under one state root.
 
 ### The plan file
 
@@ -107,7 +107,7 @@ merge:
 | `rewrite-inputs`    | renamed repositories, old `owner/name` to the new one and the renamed input names                          |
 | `check`             | the command run in each flake directory of a step, with a per-repository override                          |
 | `pull-request`      | templates for the branch, the subject and each input's body line                                           |
-| `limits`            | `updates`, alive at once in one run; the machine-wide check limit is no plan key                           |
+| `limits`            | `updates`, alive at once in one run; the check limit of a state root is no plan key                        |
 | `merge`             | the command, as a list of arguments over `{list}` and `{report}`, and its working directory                |
 
 - **A renamed repository:** a flake whose lock names an old name of `rewrite-inputs` gets a step even when nothing is behind, and the step points the input at the new repository under its new input name; `inputs`' predicate applies to the new name.
@@ -187,14 +187,14 @@ Each key under `flakes` is a directory relative to the repository's top, `.` for
 
 Each takes `--plan <file>`.
 
-| Command                       | Does                                                                                                  |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `plan`                        | prints the rounds, each step's flakes, inputs and needs, the cut edges and the unreachable nodes      |
-| `run`                         | takes the snapshot when the journal has none, reads merges from the forge, and advances every step    |
-| `status`                      | prints one line a step: its state, kind, pull request, worktree and log, and whether a run is alive   |
-| `skip <step> --reason <text>` | leaves a step out; the steps that need it go on with its repository's tip as it is                    |
-| `retry <step>`                | removes the step's worktree and branch and makes it runnable from the default branch's tip            |
-| `verify`                      | reads every in-scope lock again, and exits 0 with `all green` or 1 listing each input short of target |
+| Command                       | Does                                                                                                                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `plan`                        | prints the rounds, each step's flakes, inputs and needs, the cut edges and the unreachable nodes                                                                                            |
+| `run`                         | takes the snapshot when the journal has none, reads merges from the forge, and advances every step                                                                                          |
+| `status`                      | prints one line a step: its state, kind, pull request, worktree and log, and whether a run is alive                                                                                         |
+| `skip <step> --reason <text>` | leaves a step out; the steps that need it go on with its repository's tip as it is                                                                                                          |
+| `retry <step>`                | removes the step's worktree, not its branch, and makes it runnable from the default branch's tip; an open pull request is kept, and the rerun's commit goes to it with `--force-with-lease` |
+| `verify`                      | reads every in-scope lock again, and exits 0 with `all green` or 1 listing each input short of target                                                                                       |
 
 `run` exits 0 when every step is merged or skipped, 10 when a step is `failed`, 3 when all that remains waits on merges, and 1 on an error of its own; 10 comes before 3.
 
@@ -209,16 +209,21 @@ Each takes `--plan <file>`.
 - **A step's state** is a fold over its events, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
   - `pending` waits to run, with the phase it runs next, and is `ready` once each step it needs is `merged` or `skipped`.
   - `running` is a phase started by the run holding the run lock; a phase any other run started and never finished runs again.
-  - `opened` holds through the step's phases; a step whose `pr` phase is done and that never opened runs that phase again.
+  - `opened` comes only from an `opened` event, which the runner's `pr` phase writes naming the pull request the body program synced or opened, and holds through the step's phases; a step whose `pr` phase is done and that never opened runs that phase again.
+  - The step's pull request is the one its latest `opened` event names; the fold can't tell an open pull request from a closed one, the runner's `opened` event does, so the `reuse-pr` a waiting step shows is only a hint for its branch.
   - `blocked` is a waiting step that needs one `failed` or `blocked`.
-  - `merged` holds whatever follows; `skipped` and `failed` hold until `retried`, which starts the step again, or, for `failed`, an `adopted` fix commit, which runs the rewrite and update again after an `update` failure, judging "changes nothing" against the step's base, and is checked again after any other.
+  - `merged` holds whatever follows; `skipped` and `failed` hold until `retried`, which starts the step again from its `worktree` phase, keeping its pull request as the hint the rerun's commit is pushed to with `--force-with-lease`, or, for `failed`, an `adopted` fix commit, which runs the rewrite and update again after an `update` failure, judging "changes nothing" against the step's base, and is checked again after any other.
 - **A new `snapshot`** derives the steps again, and carries each step's history to the step of the new derivation with the same repository and branch, compared without case:
   - a merge carries only when the inputs and their targets are the same;
   - a skip and its reason always carry;
-  - an open pull request always carries: with the same targets the step stays `opened`; else it runs again from its worktree on its branch, and its state names the pull request, `reuse-pr`, its amended commit goes to;
+  - an open pull request always carries: with the same targets the step keeps its state, `opened`, `failed` with its kind, or between or in its phases; else it runs again from its `worktree` phase on its branch, and its state names the pull request, `reuse-pr`, as the hint its amended commit goes to;
   - every other step starts afresh.
 - **Failure kinds:** `update`, `check`, `push`, `pr`, `merge` and `conflict`.
 - **`run.lock`** is held as an OS lock for its run's life, and the OS frees it when the run's process ends; a run is live while that lock is held, and `run.json` gives its details: the process id, that process's start time, the plan file, the command and the start of the run.
+  A `run.lock` held while no `run.json` names a live process may be another command testing it, so it is tried again after 200 ms before it counts as a run with no details.
+  A run refused the lock names the holder's process from `run.json`.
 - **Check slots** are OS locks on the files in `.checks/` under the state root, at most 2 held at once by the runs under that state root, counted and taken under the folder's `guard.lock`; a slot's file names the check command its holder started, and the slot stays held while that command runs.
   The limit covers one state root, not checks run by hand.
+  The slots are counted through the real path of `.checks`, so a symbolic link to it counts the same slots.
+- **A lock attempt that fails** closes the channel it opened, but for a lock this process already holds outside its registry, a fault: that channel stays open, as closing it would free the lock held.
 - **`merge-list.txt`** holds one `owner/repo#N` a line, the opened pull requests whose needs are merged, for the merge command.
