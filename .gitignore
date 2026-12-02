@@ -1,0 +1,9 @@
+# Nix: build outputs, and the dev shell's state.
+/result
+/result-*
+/.direnv/
+
+# Project-scope skill installs, symlinks into the Nix store, not source.
+/.agents/skills/
+/.claude/skills/
+/.claude/settings.local.json
