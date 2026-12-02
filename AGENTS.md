@@ -2,23 +2,30 @@
 
 A flake-input bump cascade across repositories, run from a declared plan and supervised by an agent.
 
-The program, `nix-flake-bump-cascade`, written in babashka, comes in this repository's next commits; this file states its design, and its layout so far.
+The program, `nix-flake-bump-cascade`, is written in babashka; this file states its design, and its layout so far.
 
 ## Layout
 
 - `flake.nix`: the dev shell, the formatter and the checks.
+- `bb.edn`: the classpath, `src/` and `resources/`, and the `test` task.
+- `src/nix_flake_bump_cascade/`: the program, namespaces under `nix-flake-bump-cascade.`, pure functions in a core and side effects at the edges.
+  - `main.clj`: the command line, `bb -m nix-flake-bump-cascade.main <command>`, each command's options parsed by babashka.cli.
+  - `plan.clj`: pure: the plan file's schema, its YAML reading, its merge over the defaults, its validation, and `value`, the one accessor the program reads plan keys through, each key a literal string.
+  - `plan_files.clj`: reads the defaults, the plan file and its manifest file, and hands their texts to `plan.clj`.
+  - `flake_ref.clj`: a lock's `github` or `git` input reference read into the GitHub repository it names.
+  - `template.clj`: the plan's `{field}` templates.
+  - `journal.clj`: the journal's events, its reader and its writer.
+  - `step_states.clj`: the fold from the journal's events to each step's state.
+  - `state_folder.clj`: the state folder's files, the run lock and the check slots.
+- `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
+- `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `LICENSE`: the MIT License.
-- `bb.edn`: the source path and the `test` task.
-- `src/nix_flake_bump_cascade/journal.clj`: the journal's events, its reader and its writer.
-- `src/nix_flake_bump_cascade/step_states.clj`: the fold from the journal's events to each step's state.
-- `src/nix_flake_bump_cascade/state_folder.clj`: the state folder's files, the run lock and the check slots.
-- `test/`: the tests, one namespace a source namespace, ending `-test`.
 
 ## Build and test
 
 - `nix develop`: the dev shell `nix-flake-bump-cascade-devshell`, with babashka, git, gh, jq, nixfmt and the treefmt wrapper.
+- `bb test`: runs every test namespace under `test/`, exiting 1 on a failure, an error or no test at all; `bb test <namespace>...` runs those named.
 - `nix fmt`: formats the tree with treefmt, nixfmt for Nix and prettier for Markdown and JSON.
-- `bb test`: runs every test namespace under `test/`.
 - `nix flake check`: runs `bb test` in the sandbox, with no network, and fails on any file `nix fmt` would change.
 
 ## Design
@@ -35,21 +42,51 @@ The program, `nix-flake-bump-cascade`, written in babashka, comes in this reposi
 
 ### The plan file
 
-One JSON file, merged over a defaults file that ships with the program and lists every key; an unknown key is a usage error.
+One YAML file, merged over the defaults file that ships with the program, `resources/nix-flake-bump-cascade/defaults.yaml`, which lists every key with its default and a comment:
 
-| Key            | Holds                                                                                                               |
-| -------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `name`         | the run's name, which names its state folder                                                                        |
-| `repositories` | the manifest, inline or as `repositories-from: <file>`: each `owner/name`, its checkout path and its default branch |
-| `flakes`       | per repository, the flake directories, or `discover`: every `flake.lock` in the tip's tree, less `skip-flakes`      |
-| `inputs`       | the predicate as data: `owners`, `types` (`github`, `git`), `include` and `exclude`                                 |
-| `ignore-paths` | paths a commit may touch without moving a target, such as a dev shell's sub-flake                                   |
-| `self-inputs`  | `ignore`: an input naming its own flake makes no step and counts as current                                         |
-| `cut`          | the edges to cut in a cycle the ignored paths leave, each `consumer flake -> input`                                 |
-| `check`        | the command run in each flake directory of a step, with a per-repository override                                   |
-| `pull-request` | templates for the branch, the subject and the body, over `{inputs}`, `{old}`, `{new}` and `{compare}`               |
-| `limits`       | `checks: 2`, machine-wide, and `updates`, for each run                                                              |
-| `merge`        | the command template and its working directory                                                                      |
+```yaml
+name: spring
+repositories-from: repositories.yaml
+ignore-paths: [skills-devshell]
+rewrite-inputs:
+  octo/old-gears:
+    repository: octo/gears
+    input-names:
+      old-gears: gears
+merge:
+  command: [merge-pull-requests, --from, "{list}", --report, "{report}"]
+```
+
+- **Merging:** a mapping merges key by key, and a list or a scalar replaces the default whole.
+  `null` gives no value to a key whose comment says it takes null, and is an error on any other key.
+- **Usage errors**, exit 2, each naming its file and key, a value shown as the file wrote it:
+  - an unknown key, naming the nearest known one;
+  - a repeated key, an anchor, an alias, a tag or a second document;
+  - a bad value, a repeated item in a list of distinct items, and two keys or items that name one repository.
+- **Repository names,** `owner/name`, compare without case everywhere.
+
+| Key                 | Holds                                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------ |
+| `name`              | the run's name, which names its state folder                                                           |
+| `repositories`      | the manifest: each `owner/name`, its checkout path and its default branch, no checkout shared          |
+| `repositories-from` | the manifest as a YAML file of its own, in place of `repositories`                                     |
+| `flakes`            | per repository, the flake directories, or `discover`: every `flake.lock` in the tip's tree             |
+| `skip-flakes`       | per repository, the directories `discover` leaves out                                                  |
+| `inputs`            | the predicate as data: `owners`, `types` (`github`, `git`), `include` and `exclude`                    |
+| `ignore-paths`      | paths a commit may touch without moving a target, such as a dev shell's sub-flake                      |
+| `self-inputs`       | `ignore`: an input naming its own flake makes no step and counts as current                            |
+| `cut`               | the edges to cut in a cycle the ignored paths leave, each a consumer flake and the repository it names |
+| `rewrite-inputs`    | renamed repositories, old `owner/name` to the new one and the renamed input names                      |
+| `check`             | the command run in each flake directory of a step, with a per-repository override                      |
+| `pull-request`      | templates for the branch, the subject and each input's body line                                       |
+| `limits`            | `updates`, alive at once in one run; the machine-wide check limit is no plan key                       |
+| `merge`             | the command, as a list of arguments over `{list}` and `{report}`, and its working directory            |
+
+- **A renamed repository:** a flake whose lock names an old name of `rewrite-inputs` gets a step even when nothing is behind, and the step points the input at the new repository under its new input name; `inputs`' predicate applies to the new name.
+- **A step's branch** renders `{name}`, `{step}`, `{dirs}` and `{inputs}`, and must be a valid branch name, unique among its repository's steps.
+- **A `git` input** with a URL such as `ssh://git@github.com/octo/widgets` is read with a URL parser into the same `owner/name`, `ref` and `dir` a `github` input gives, `dir` `.` for the top.
+- **The program reads each plan key through `plan/value`** with literal keys. A test parses the sources and fails when the defaults file lacks a key they read, through `plan/value`, `get` or `get-in`, or when they name `plan/value` other than as the head of a call; others fail when the defaults file and the schema differ, or a key in it lacks a comment.
+- **`plan --plan <file> --show-config`** prints the effective plan as YAML, each value with the file it came from in a comment; `plan --show-defaults` prints the defaults file.
 
 The target is a snapshot: every in-scope repository's tip and lock files, read once when a run starts and journaled.
 

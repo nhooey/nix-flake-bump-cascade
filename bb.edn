@@ -1,19 +1,6 @@
-{:paths ["src"]
+{:paths ["src" "resources"]
  :tasks
- {test
-  {:doc "Runs every test namespace under test/, exiting 1 on a failure or an error."
-   :extra-paths ["test"]
-   :requires ([babashka.fs :as fs]
-              [clojure.string :as str]
-              [clojure.test :as t])
-   :task (let [namespaces (->> (fs/glob "test" "**_test.clj")
-                               (map (fn [path]
-                                      (-> (str (fs/relativize "test" path))
-                                          fs/strip-ext
-                                          (str/replace "/" ".")
-                                          (str/replace "_" "-")
-                                          symbol)))
-                               sort)]
-           (apply require namespaces)
-           (let [{:keys [fail error]} (apply t/run-tests namespaces)]
-             (when (pos? (+ fail error)) (System/exit 1))))}}}
+ {test {:doc "Runs every test namespace under test/, a file ending in _test.clj, or those named as arguments, exiting 1 on a failure or an error."
+        :extra-paths ["test"]
+        :requires ([nix-flake-bump-cascade.test-runner :as runner])
+        :task (runner/run-tests "test" *command-line-args*)}}}
