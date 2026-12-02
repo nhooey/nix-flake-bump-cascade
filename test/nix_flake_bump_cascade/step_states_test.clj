@@ -1,25 +1,38 @@
 (ns nix-flake-bump-cascade.step-states-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [nix-flake-bump-cascade.journal :as journal]
             [nix-flake-bump-cascade.step-states :as step-states]))
 
+(def ^:private t1 [{:input "nixpkgs" :target "r1"}])
+(def ^:private t2 [{:input "nixpkgs" :target "r2"}])
+
 ;; A chain: the leaf `a`, `b` needing it, and `c` needing `b`.
 (def chain
-  [{:id "o/a~0" :needs []}
-   {:id "o/b~0" :needs ["o/a~0"]}
-   {:id "o/c~0" :needs ["o/b~0"]}])
+  [{:id "o/a~0" :needs [] :repository "o/a" :branch "bump" :targets t1}
+   {:id "o/b~0" :needs ["o/a~0"] :repository "o/b" :branch "bump" :targets t1}
+   {:id "o/c~0" :needs ["o/b~0"] :repository "o/c" :branch "bump" :targets t1}])
+
+(defn- snapshot [steps]
+  {:event "snapshot" :steps (mapv #(select-keys % [:id :repository :branch :targets]) steps)})
+
+(def ^:private run-1 {:pid 1 :process-start "2026-12-01T10:00:00Z"})
 
 (defn- phase [step p status & {:as extra}]
-  (merge {:event "phase" :step step :phase p :status status :pid 1} extra))
+  (merge {:event "phase" :step step :phase p :status status}
+         (when (= status "started") run-1)
+         extra))
 
 (defn- through [step & ps]
   (mapcat (fn [p] [(phase step p "started") (phase step p "done")]) ps))
 
-(defn- states [events & [live-pid]]
-  (step-states/step-states chain events live-pid))
+(defn- opened [step pr] {:event "opened" :step step :pr pr :commit "c1"})
+
+(defn- states [events & [live]]
+  (step-states/step-states chain (cons (snapshot chain) events) live))
 
 (defn- state-of [result id] (get-in result [id :state]))
 
@@ -34,25 +47,37 @@
   (is (= "rewrite" (get-in (states (through "o/a~0" "worktree")) ["o/a~0" :next-phase])))
   (is (= "update" (get-in (states (through "o/a~0" "worktree" "rewrite")) ["o/a~0" :next-phase]))))
 
+(def ^:private before-pr (apply through "o/a~0" (butlast step-states/phases)))
+
 (deftest a-step-opens-then-merges-and-frees-the-steps-that-need-it
-  (let [opened (concat (through "o/a~0" "worktree" "rewrite" "update" "check" "commit" "push" "pr")
-                       [{:event "opened" :step "o/a~0" :pr 4 :commit "c1"}])
-        merged (concat opened [{:event "merged" :step "o/a~0" :pr 4 :merge-commit "m1"}])]
-    (is (= {:state "opened" :pr 4 :commit "c1"} (select-keys ((states opened) "o/a~0") [:state :pr :commit])))
-    (is (false? (get-in (states opened) ["o/b~0" :ready])))
+  (let [opened-events (concat before-pr (through "o/a~0" "pr") [(opened "o/a~0" 4)])
+        merged (concat opened-events [{:event "merged" :step "o/a~0" :pr 4 :merge-commit "m1"}])]
+    (is (= {:state "opened" :pr 4 :commit "c1"} (select-keys ((states opened-events) "o/a~0") [:state :pr :commit])))
+    (is (false? (get-in (states opened-events) ["o/b~0" :ready])))
     (is (= {:state "merged" :pr 4 :merge-commit "m1"}
            (select-keys ((states merged) "o/a~0") [:state :pr :merge-commit])))
     (is (true? (get-in (states merged) ["o/b~0" :ready])))))
 
+(deftest the-pull-request-phase-may-finish-after-the-step-opens
+  (doseq [live [nil run-1]]
+    (is (= "opened" (state-of (states (concat before-pr [(phase "o/a~0" "pr" "started") (opened "o/a~0" 4)
+                                                         (phase "o/a~0" "pr" "done")])
+                                      live)
+                              "o/a~0")))))
+
+(deftest a-step-never-opened-runs-its-pull-request-phase-again
+  (let [r ((states (concat before-pr (through "o/a~0" "pr"))) "o/a~0")]
+    (is (= {:state "pending" :next-phase "pr"} (select-keys r [:state :next-phase])))))
+
 (deftest a-started-phase-runs-only-under-its-live-run
   (let [events [(phase "o/a~0" "worktree" "started" :worktree "/w/a")
                 (phase "o/a~0" "worktree" "done")
-                (phase "o/a~0" "update" "started" :pid 7 :log "/l/update.log")]]
-    (testing "the run lock's process started it: running"
+                (phase "o/a~0" "update" "started" :log "/l/update.log")]]
+    (testing "the run holding the run lock started it: running"
       (is (= {:state "running" :phase "update" :worktree "/w/a"}
-             (select-keys ((states events 7) "o/a~0") [:state :phase :worktree]))))
-    (testing "another process holds the lock, or none does: the phase runs again"
-      (doseq [live [nil 8]]
+             (select-keys ((states events run-1) "o/a~0") [:state :phase :worktree]))))
+    (testing "another run holds the lock, the same pid started anew, or none does: the phase runs again"
+      (doseq [live [nil {} {:pid 2 :process-start (:process-start run-1)} {:pid 1 :process-start "2026-12-02T00:00:00Z"}]]
         (is (= {:state "pending" :ready true :next-phase "update"}
                (select-keys ((states events live) "o/a~0") [:state :ready :next-phase])))))
     (is (= {"update" "/l/update.log"} (get-in (states events) ["o/a~0" :logs])))))
@@ -73,6 +98,22 @@
     (is (= {:state "pending" :ready true :next-phase "check" :commit "fix"}
            (select-keys (r "o/a~0") [:state :ready :next-phase :commit])))
     (is (= "pending" (state-of r "o/b~0")))))
+
+(deftest an-adopted-fix-for-an-update-failure-runs-the-rewrite-and-update-again
+  (doseq [failed-phase ["rewrite" "update"]]
+    (is (= "rewrite" (get-in (states (concat (through "o/a~0" "worktree" "rewrite")
+                                             [{:event "failed" :step "o/a~0" :phase failed-phase :kind "update"}
+                                              {:event "adopted" :step "o/a~0" :commit "fix"}]))
+                             ["o/a~0" :next-phase])))))
+
+(deftest an-adopted-fix-to-an-opened-pull-request-reopens-it
+  (let [events (concat before-pr (through "o/a~0" "pr") [(opened "o/a~0" 4)
+                                                         {:event "failed" :step "o/a~0" :kind "merge"}
+                                                         {:event "adopted" :step "o/a~0" :commit "fix"}])]
+    (is (= {:next-phase "check" :reuse-pr 4} (select-keys ((states events) "o/a~0") [:next-phase :reuse-pr])))
+    (is (= {:state "opened" :pr 4}
+           (select-keys ((states (concat events (through "o/a~0" "check" "commit" "push" "pr"))) "o/a~0")
+                        [:state :pr])))))
 
 (deftest adoption-needs-a-failure
   (is (= "update" (get-in (states (concat (through "o/a~0" "worktree" "rewrite")
@@ -98,91 +139,268 @@
                                      {:event "skipped" :step "o/a~0" :reason "late"}])
                             "o/a~0"))))
 
-(deftest a-new-snapshot-starts-the-fold-again
-  (is (= "pending" (state-of (states [{:event "failed" :step "o/a~0" :kind "update"}
-                                      {:event "snapshot"}])
-                             "o/a~0"))))
+;; Snapshots.
+
+(defn- step [id repository branch targets] {:id id :needs [] :repository repository :branch branch :targets targets})
+
+(def ^:private earlier
+  [(step "o/a~0" "o/a" "bump" t1)
+   (step "o/b~0" "o/b" "bump" t1)
+   (step "o/c~0" "o/c" "bump" t1)
+   (step "o/d~0" "o/d" "bump" t1)])
+
+(def ^:private earlier-events
+  [(snapshot earlier)
+   (opened "o/a~0" 1)
+   {:event "merged" :step "o/b~0" :pr 2 :merge-commit "m2"}
+   {:event "skipped" :step "o/c~0" :reason "broken upstream"}
+   {:event "failed" :step "o/d~0" :kind "check"}])
+
+(defn- after [steps & events]
+  (step-states/step-states steps (concat earlier-events [(snapshot steps)] events) nil))
+
+(deftest a-new-snapshot-carries-each-repository-and-branch
+  (let [renumbered [(step "o/a~7" "O/A" "Bump" t1)
+                    (step "o/b~7" "o/b" "BUMP" t1)
+                    (step "o/c~7" "o/c" "bump" t2)
+                    (step "o/d~7" "o/d" "bump" t1)
+                    (step "o/e~7" "o/e" "bump" t1)]
+        r (after renumbered)]
+    (testing "an open pull request with the same targets stays opened"
+      (is (= {:state "opened" :pr 1 :commit "c1"} (select-keys (r "o/a~7") [:state :pr :commit]))))
+    (testing "a merge with the same targets carries"
+      (is (= {:state "merged" :pr 2 :merge-commit "m2"} (select-keys (r "o/b~7") [:state :pr :merge-commit]))))
+    (testing "a skip carries whatever the targets"
+      (is (= {:state "skipped" :reason "broken upstream"} (select-keys (r "o/c~7") [:state :reason]))))
+    (testing "a failure, and a step of a new branch, start afresh"
+      (is (= {:state "pending" :next-phase "worktree"} (select-keys (r "o/d~7") [:state :next-phase])))
+      (is (= {:state "pending" :next-phase "worktree"} (select-keys (r "o/e~7") [:state :next-phase]))))))
+
+(deftest a-snapshot-with-moved-targets-runs-the-step-again
+  (let [moved [(step "o/a~0" "o/a" "bump" t2) (step "o/b~0" "o/b" "bump" t2)]
+        r (after moved)]
+    (testing "an open pull request: the step runs again from its worktree, to push to that pull request"
+      (is (= {:state "pending" :next-phase "worktree" :reuse-pr 1} (select-keys (r "o/a~0") [:state :next-phase :reuse-pr])))
+      (testing "and is opened again when its pr phase is done"
+        (is (= {:state "opened" :pr 1}
+               (select-keys ((apply after moved (apply through "o/a~0" step-states/phases)) "o/a~0") [:state :pr])))))
+    (testing "a merge doesn't carry"
+      (is (= {:state "pending" :next-phase "worktree"} (select-keys (r "o/b~0") [:state :next-phase])))
+      (is (nil? (get-in r ["o/b~0" :merge-commit]))))))
+
+(deftest a-branch-carries-only-within-its-repository
+  (let [r (after [(step "o/x~0" "o/x" "bump" t1)])]
+    (is (= "pending" (state-of r "o/x~0")))))
+
+(deftest a-reused-id-starts-from-its-own-branch
+  (let [r (after [(step "o/b~0" "o/e" "bump" t1) (step "o/a~0" "o/b" "bump" t1)])]
+    (is (= "pending" (state-of r "o/b~0")))
+    (is (= "merged" (state-of r "o/a~0")))))
+
+(deftest a-retry-under-a-later-snapshot-undoes-what-it-carried
+  (let [steps [(step "o/c~1" "o/c" "bump" t1)]]
+    (is (= "pending" (state-of (step-states/step-states
+                                steps
+                                (concat earlier-events [(snapshot steps) {:event "retried" :step "o/c~1"} (snapshot steps)])
+                                nil)
+                               "o/c~1")))))
 
 (deftest the-cut-line-marker-names-no-step
   (is (= "pending" (state-of (states [{:event "skipped" :line 3 :reason "cut short"}]) "o/a~0"))))
 
-;; Generated journals: a random set of steps, each needing earlier ones,
-;; and random events about them, whole or malformed, in any order.
+(deftest a-malformed-event-stops-the-fold
+  (is (thrown? clojure.lang.ExceptionInfo (states [{:event "merged" :step "o/a~0" :pr 1}]))))
 
-(def gen-steps
-  (gen/bind (gen/choose 1 6)
-            (fn [n]
-              (let [ids (mapv #(str "o/r" % "~0") (range n))]
-                (apply gen/tuple
-                       (map (fn [i id]
-                              (gen/fmap (fn [needs] {:id id :needs (vec (distinct needs))})
-                                        (if (zero? i)
-                                          (gen/return [])
-                                          (gen/vector (gen/elements (subvec ids 0 i)) 0 3))))
-                            (range) ids))))))
+;; The reference model: each step's own events read through a table of
+;; transitions, keyed by repository and branch from the snapshot that
+;; began them, and the state read straight from the needs.
+
+(defn- event-kind [{:keys [event status]}]
+  (if (= event "phase") (keyword status) (keyword event)))
+
+(def ^:private transitions
+  "[mode kind] -> mode, for each change; an event the table lacks changes
+  nothing. `:any` is every mode but `:merged`."
+  {[:any :merged] :merged
+   [:any :retried] :fresh
+   [:fresh :skipped] :skipped [:started :skipped] :skipped [:between :skipped] :skipped
+   [:opened :skipped] :skipped [:failed :skipped] :skipped
+   [:fresh :failed] :failed [:started :failed] :failed [:between :failed] :failed
+   [:opened :failed] :failed [:failed :failed] :failed
+   [:failed :adopted] :between
+   [:fresh :started] :started [:started :started] :started [:between :started] :started
+   [:fresh :done] :between [:started :done] :between [:between :done] :between
+   [:fresh :opened] :opened [:started :opened] :opened [:between :opened] :opened})
+
+(def ^:private model-fresh {:mode :fresh :done #{}})
+
+(defn- model-step [s e]
+  (let [kind (event-kind e)
+        to (when-not (= :merged (:mode s)) (or (transitions [:any kind]) (transitions [(:mode s) kind])))
+        s' (assoc s :mode to)]
+    (if-not to
+      s
+      (case kind
+        :retried model-fresh
+        (:merged :opened) (assoc s' :pr? true)
+        :skipped s'
+        :failed (assoc s' :kind (:kind e) :failed-phase (or (:phase e) (:phase s)) :phase nil :by nil)
+        :adopted (assoc s' :done (set (take-while #(not= % (if (= "update" (:kind s)) "rewrite" "check"))
+                                                  step-states/phases)))
+        :started (assoc s' :phase (:phase e) :by (select-keys e [:pid :process-start]))
+        :done (cond-> (assoc s' :done (conj (:done s) (:phase e)) :phase nil :by nil)
+                (and (= "pr" (:phase e)) (:pr? s)) (assoc :mode :opened))))))
+
+(defn- model-key [{:keys [repository branch]}] [(str/lower-case repository) (str/lower-case branch)])
+
+(defn- model-start
+  "A step's state as its snapshot begins, from what its key carried."
+  [carried step]
+  (let [{s :state earlier :step} (carried (model-key step))
+        same (= (set (:targets earlier)) (set (:targets step)))]
+    (cond
+      (nil? s) model-fresh
+      (= :merged (:mode s)) (if same s model-fresh)
+      (= :skipped (:mode s)) s
+      (:pr? s) (if (and same (= :opened (:mode s))) s (assoc model-fresh :pr? true))
+      :else model-fresh)))
+
+(defn- model-modes
+  "Each step id's model state after `events`, which begin with a
+  snapshot or are about `steps` alone."
+  [steps events]
+  (let [begin (fn [carried derivation] (into {} (map (fn [st] [(:id st) (model-start carried st)])) derivation))
+        end (fn [carried derivation modes]
+              (reduce (fn [acc st]
+                        (let [s (modes (:id st))]
+                          (if (or (#{:merged :skipped} (:mode s)) (:pr? s))
+                            (assoc acc (model-key st) {:state s :step st})
+                            (dissoc acc (model-key st)))))
+                      carried derivation))
+        [_ _ modes]
+        (reduce (fn [[carried derivation modes] e]
+                  (if (= "snapshot" (:event e))
+                    (let [carried (end carried derivation modes)]
+                      [carried (:steps e) (begin carried (:steps e))])
+                    [carried derivation (if (contains? modes (:step e)) (update modes (:step e) model-step e) modes)]))
+                [{} nil (begin {} steps)]
+                events)]
+    modes))
+
+(defn- model
+  "Each step's `{:state :ready :next-phase :reuse-pr?}` by the reference model."
+  [steps events live]
+  (let [modes (model-modes steps events)
+        needs (into {} (map (juxt :id :needs)) steps)
+        running? (fn [id] (let [{:keys [mode by]} (modes id)] (and (= mode :started) live (= by (select-keys live [:pid :process-start])))))
+        waiting? (fn [id] (and (#{:fresh :between :started} (:mode (modes id))) (not (running? id))))
+        state (fn state [id]
+                (cond
+                  (running? id) "running"
+                  (waiting? id) (if (some #(#{"failed" "blocked"} (state %)) (needs id)) "blocked" "pending")
+                  :else (name (:mode (modes id)))))
+        place #(.indexOf ^java.util.List step-states/phases %)
+        next-phase (fn [{:keys [mode phase done]}]
+                     (if (= mode :started)
+                       phase
+                       (or (first (filter (fn [p] (every? #(< (place %) (place p)) done)) step-states/phases))
+                           "pr")))]
+    (into {}
+          (map (fn [{:keys [id]}]
+                 (let [s (state id)]
+                   [id (cond-> {:state s :reuse-pr? (boolean (and (:pr? (modes id)) (#{"pending" "running" "failed" "blocked"} s)))}
+                         (= s "pending") (assoc :ready (every? #(#{"merged" "skipped"} (state %)) (needs id))
+                                                :next-phase (next-phase (modes id))))])))
+          steps)))
+
+;; Generated journals: derivations over a few repositories and branches,
+;; spelled in either case, that renumber step ids, give an id to another
+;; branch, and share a branch name across repositories, each with random
+;; whole events about its steps, in any order.
+
+(def ^:private keys-universe
+  (for [repository ["o/a" "o/b"] branch ["bump" "fix"]] [repository branch]))
+
+(def gen-derivation
+  (gen/let [chosen (gen/fmap #(vec (distinct %)) (gen/vector (gen/elements keys-universe) 1 4))
+            ids (gen/shuffle (mapv #(str "o/r" % "~0") (range 6)))
+            upper (gen/vector gen/boolean (count chosen))
+            targets (gen/vector (gen/elements [t1 t2]) (count chosen))
+            needs (gen/vector (gen/vector (gen/choose 0 3) 0 2) (count chosen))]
+    (mapv (fn [i [repository branch]]
+            {:id (ids i)
+             :repository (if (upper i) (str/upper-case repository) repository)
+             :branch (if (upper i) (str/upper-case branch) branch)
+             :targets (targets i)
+             :needs (vec (distinct (keep #(when (< % i) (ids %)) (needs i))))})
+          (range) chosen)))
+
+(def runs [{:pid 1 :process-start "t1"} {:pid 2 :process-start "t2"} {:pid 1 :process-start "t3"}])
 
 (defn gen-event [ids]
-  (let [step (gen/elements (conj ids "o/unknown~0"))]
-    (gen/one-of
-     [(gen/hash-map :event (gen/return "phase") :step step
-                    :phase (gen/elements (conj step-states/phases "deploy"))
-                    :status (gen/elements ["started" "done"]) :pid (gen/elements [1 2]))
-      (gen/hash-map :event (gen/return "opened") :step step :pr gen/nat :commit (gen/elements ["c1" "c2"]))
-      (gen/hash-map :event (gen/return "merged") :step step :pr gen/nat :merge-commit (gen/return "m"))
-      (gen/hash-map :event (gen/return "failed") :step step
-                    :kind (gen/elements (conj (vec journal/failure-kinds) "boom")))
-      (gen/hash-map :event (gen/return "skipped") :step step :reason (gen/return "r"))
-      (gen/hash-map :event (gen/return "skipped") :line gen/nat :reason (gen/return "cut short"))
-      (gen/hash-map :event (gen/return "retried") :step step)
-      (gen/hash-map :event (gen/return "adopted") :step step :commit (gen/return "fix"))
-      (gen/return {:event "snapshot"})
-      (gen/return {:event "opened"})])))
+  (gen/bind
+   (gen/elements (conj ids "o/unknown~0"))
+   (fn [step]
+     (gen/frequency
+      [[6 (gen/fmap (fn [[p run]] (merge {:event "phase" :step step :phase p :status "started"} run))
+                    (gen/tuple (gen/elements step-states/phases) (gen/elements runs)))]
+       [6 (gen/fmap (fn [p] {:event "phase" :step step :phase p :status "done"}) (gen/elements step-states/phases))]
+       [2 (gen/fmap (fn [pr] {:event "opened" :step step :pr pr :commit "c1"}) gen/nat)]
+       [1 (gen/return {:event "merged" :step step :pr 9 :merge-commit "m"})]
+       [2 (gen/fmap (fn [[k p]] (merge {:event "failed" :step step :kind k} (when p {:phase p})))
+                    (gen/tuple (gen/elements (vec journal/failure-kinds))
+                               (gen/elements (conj step-states/phases nil))))]
+       [1 (gen/return {:event "skipped" :step step :reason "r"})]
+       [1 (gen/fmap (fn [n] {:event "skipped" :line n :reason "cut short"}) gen/nat)]
+       [1 (gen/return {:event "retried" :step step})]
+       [2 (gen/return {:event "adopted" :step step :commit "fix"})]]))))
 
 (def gen-journal
-  (gen/bind gen-steps
-            (fn [steps]
-              (gen/tuple (gen/return steps)
-                         (gen/vector (gen-event (mapv :id steps)) 0 40)
-                         (gen/elements [nil 1 2])))))
+  (gen/let [derivations (gen/vector gen-derivation 1 3)
+            segments (apply gen/tuple (map #(gen/vector (gen-event (mapv :id %)) 0 15) derivations))
+            live (gen/elements (conj runs nil {}))]
+    {:derivations derivations
+     :events (vec (mapcat (fn [d es] (cons (snapshot d) es)) derivations segments))
+     :live live}))
 
-(defn- one-state-problems
-  "What is wrong with `result`, the fold of some journal over `steps`."
-  [steps result live-pid]
+(defn- derivation-at
+  "The derivation of the last snapshot of `prefix`, with its needs."
+  [derivations prefix]
+  (let [n (count (filter #(= "snapshot" (:event %)) prefix))]
+    (derivations (max 0 (dec n)))))
+
+(defn- problems
+  "What is wrong with `result`, the fold of `events` over `steps`."
+  [steps events result live]
   (let [by-id (into {} (map (juxt :id identity)) steps)
-        state (fn [id] (get-in result [id :state]))]
+        state (fn [id] (get-in result [id :state]))
+        expected (model steps events live)]
     (concat
      (when (not= (set (keys by-id)) (set (keys result))) ["the steps folded aren't the steps given"])
      (for [[id {s :state :as r}] result
-           problem [(when-not (some #{s} step-states/states) (str id " has no known state"))
+           :let [m (expected id)
+                 got (cond-> {:state s :reuse-pr? (some? (:reuse-pr r))}
+                       (= s "pending") (assoc :ready (:ready r) :next-phase (:next-phase r)))]
+           problem [(when (not= got m) (str id " is " (pr-str got) ", the model says " (pr-str m)))
+                    (when-not (some #{s} step-states/states) (str id " has no known state"))
                     (when (and (= s "failed") (not (journal/failure-kinds (:kind r)))) (str id " failed with no kind"))
                     (when (and (#{"opened" "merged"} s) (nil? (:pr r))) (str id " has no pull request"))
-                    (when (and (= s "running") (nil? live-pid)) (str id " runs with no live run"))
+                    (when (and (= s "merged") (nil? (:merge-commit r))) (str id " has no merge commit"))
+                    (when (and (= s "running") (empty? live)) (str id " runs with no live run"))
                     (when (and (= s "blocked")
                                (not-any? #(#{"failed" "blocked"} (state %)) (:needs (by-id id))))
-                      (str id " is blocked by nothing"))
-                    (when (and (= s "pending")
-                               (not= (:ready r) (every? #(#{"merged" "skipped"} (state %)) (:needs (by-id id)))))
-                      (str id " is ready when it isn't, or not when it is"))]
+                      (str id " is blocked by nothing"))]
            :when problem]
        problem))))
 
-(defn- since-last-snapshot [events]
-  (count (take-while #(not= "snapshot" (:event %)) (reverse events))))
-
-(deftest every-prefix-of-a-journal-gives-each-step-exactly-one-state
+(deftest every-prefix-of-a-journal-gives-each-step-the-models-state
   (let [result
         (tc/quick-check
          300
-         (prop/for-all [[steps events live-pid] gen-journal]
-           (let [prefixes (map #(subvec events 0 %) (range (inc (count events))))
-                 folds (mapv #(step-states/step-states steps % live-pid) prefixes)]
-             (and (every? empty? (map #(one-state-problems steps % live-pid) folds))
-                  ;; Within one snapshot, a merged step stays merged.
-                  (every? (fn [[i j]]
-                            (or (< (since-last-snapshot (nth prefixes j)) (- j i))
-                                (every? (fn [{:keys [id]}]
-                                          (or (not= "merged" (get-in (folds i) [id :state]))
-                                              (= "merged" (get-in (folds j) [id :state]))))
-                                        steps)))
-                          (for [j (range (count folds)) i (range j)] [i j]))))))]
+         (prop/for-all [{:keys [derivations events live]} gen-journal]
+           (every? (fn [n]
+                     (let [prefix (subvec events 0 n)
+                           steps (derivation-at derivations prefix)]
+                       (empty? (problems steps prefix (step-states/step-states steps prefix live) live))))
+                   (range (inc (count events))))))]
     (is (:pass? result) (pr-str (select-keys result [:shrunk :seed])))))
