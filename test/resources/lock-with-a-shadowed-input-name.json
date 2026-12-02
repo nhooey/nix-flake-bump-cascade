@@ -1,0 +1,94 @@
+{
+  "nodes": {
+    "app": {
+      "inputs": {
+        "gears": "gears",
+        "nixpkgs": ["nixpkgs"],
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-EEEE",
+        "owner": "octo",
+        "repo": "app",
+        "rev": "5555555555555555555555555555555555555555",
+        "type": "github"
+      },
+      "original": {
+        "owner": "octo",
+        "repo": "app",
+        "type": "github"
+      }
+    },
+    "gears": {
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-AAAA",
+        "owner": "octo",
+        "repo": "gears",
+        "rev": "1111111111111111111111111111111111111111",
+        "type": "github"
+      },
+      "original": {
+        "owner": "octo",
+        "repo": "gears",
+        "type": "github"
+      }
+    },
+    "gears_2": {
+      "locked": {
+        "lastModified": 1700000500,
+        "narHash": "sha256-BBBB",
+        "owner": "octo",
+        "repo": "gears",
+        "rev": "2222222222222222222222222222222222222222",
+        "type": "github"
+      },
+      "original": {
+        "owner": "octo",
+        "repo": "gears",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-CCCC",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "3333333333333333333333333333333333333333",
+        "type": "github"
+      },
+      "original": {
+        "id": "nixpkgs",
+        "type": "indirect"
+      }
+    },
+    "root": {
+      "inputs": {
+        "app": "app",
+        "gears": "gears_2",
+        "nixpkgs": "nixpkgs",
+        "pkgs": ["app", "nixpkgs"],
+        "systems": ["app", "systems"]
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1680000000,
+        "narHash": "sha256-DDDD",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "4444444444444444444444444444444444444444",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

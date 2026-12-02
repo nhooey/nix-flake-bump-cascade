@@ -9,6 +9,11 @@
          (flake-ref/repository {"type" "github" "owner" "octo" "repo" "widgets"}))
       "the top is \".\", as the plan names it"))
 
+(deftest a-directory-is-read-as-the-plan-names-it
+  (doseq [[dir expected] [["./sub" "sub"] ["sub/" "sub"] ["./" "."] ["./nix//dev/" "nix/dev"] ["" "."]]]
+    (is (= expected (:dir (flake-ref/repository {"type" "github" "owner" "octo" "repo" "widgets" "dir" dir})))
+        (pr-str dir))))
+
 (deftest a-git-input-reads-as-a-github-input-does
   (testing "an SSH URL, the lock's ref a full ref name"
     (is (= {:type "git" :repository "octo/legal-skills" :ref "master" :dir "."}

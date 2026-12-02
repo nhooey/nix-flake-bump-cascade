@@ -13,6 +13,8 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
   - `plan.clj`: pure: the plan file's schema, its YAML reading, its merge over the defaults, its validation, and `value`, the one accessor the program reads plan keys through, each key a literal string.
   - `plan_files.clj`: reads the defaults, the plan file and its manifest file, and hands their texts to `plan.clj`.
   - `flake_ref.clj`: a lock's `github` or `git` input reference read into the GitHub repository it names.
+  - `lock.clj`: a `flake.lock` read as Nix writes it, each input through its node's `inputs`, a root input that is a `follows` path no input of its own.
+  - `steps.clj`: pure: the steps, rounds, cut edges and unreachable nodes derived from the effective plan and a snapshot, each flake's target, and their text.
   - `template.clj`: the plan's `{field}` templates.
   - `journal.clj`: the journal's events, its reader and its writer.
   - `step_states.clj`: the fold from the journal's events to each step's state.
@@ -20,6 +22,7 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 - `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
 - `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `test/nix_flake_bump_cascade/harness/`: the test harness, described under [Tests](#tests).
+- `test/resources/`: the tests' fixture files, read by their path from the repository's top.
 - `LICENSE`: the MIT License.
 
 ## Build and test
@@ -48,6 +51,10 @@ The program's tests run it against a world of bare repositories with real git, a
 - **`merge-pull-requests` stub:** merges each listed pull request in its bare repository with a merge commit and marks it merged, but those `$STUB_MERGE_LEAVE` names and those that conflict.
 - **`create-or-update-pull-request.sh` stub:** takes the real program's modes, options and exit codes, renders the range's commits, and prints `created`, `synced` or `in sync:` with the pull request's URL, or fails with `$STUB_SYNC_FAIL`.
 - **Every stub** records its arguments and directory in `stub/calls.jsonl`, and fails on a call it doesn't answer, naming it.
+
+## Conventions
+
+- JSON is written as data or in a fixture file, never as an escaped string literal; a test of malformed JSON generates the line and then cuts it.
 
 ## Design
 
@@ -86,22 +93,22 @@ merge:
   - a bad value, a repeated item in a list of distinct items, and two keys or items that name one repository.
 - **Repository names,** `owner/name`, compare without case everywhere.
 
-| Key                 | Holds                                                                                                  |
-| ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `name`              | the run's name, which names its state folder                                                           |
-| `repositories`      | the manifest: each `owner/name`, its checkout path and its default branch, no checkout shared          |
-| `repositories-from` | the manifest as a YAML file of its own, in place of `repositories`                                     |
-| `flakes`            | per repository, the flake directories, or `discover`: every `flake.lock` in the tip's tree             |
-| `skip-flakes`       | per repository, the directories `discover` leaves out                                                  |
-| `inputs`            | the predicate as data: `owners`, `types` (`github`, `git`), `include` and `exclude`                    |
-| `ignore-paths`      | paths a commit may touch without moving a target, such as a dev shell's sub-flake                      |
-| `self-inputs`       | `ignore`: an input naming its own flake makes no step and counts as current                            |
-| `cut`               | the edges to cut in a cycle the ignored paths leave, each a consumer flake and the repository it names |
-| `rewrite-inputs`    | renamed repositories, old `owner/name` to the new one and the renamed input names                      |
-| `check`             | the command run in each flake directory of a step, with a per-repository override                      |
-| `pull-request`      | templates for the branch, the subject and each input's body line                                       |
-| `limits`            | `updates`, alive at once in one run; the machine-wide check limit is no plan key                       |
-| `merge`             | the command, as a list of arguments over `{list}` and `{report}`, and its working directory            |
+| Key                 | Holds                                                                                                      |
+| ------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `name`              | the run's name, which names its state folder                                                               |
+| `repositories`      | the manifest: each `owner/name`, its checkout path and its default branch, no checkout shared              |
+| `repositories-from` | the manifest as a YAML file of its own, in place of `repositories`                                         |
+| `flakes`            | per repository, the flake directories, or `discover`: every `flake.lock` in the tip's tree                 |
+| `skip-flakes`       | per repository, the directories `discover` leaves out                                                      |
+| `inputs`            | the predicate as data: `owners`, `types` (`github`, `git`), `include` and `exclude`                        |
+| `ignore-paths`      | paths whose changes make no input behind and whose flakes no edge reaches, such as a dev shell's sub-flake |
+| `self-inputs`       | `ignore`: an input naming its own flake makes no step and counts as current                                |
+| `cut`               | the edges to cut in a cycle the ignored paths leave, each a consumer flake and the repository it names     |
+| `rewrite-inputs`    | renamed repositories, old `owner/name` to the new one and the renamed input names                          |
+| `check`             | the command run in each flake directory of a step, with a per-repository override                          |
+| `pull-request`      | templates for the branch, the subject and each input's body line                                           |
+| `limits`            | `updates`, alive at once in one run; the machine-wide check limit is no plan key                           |
+| `merge`             | the command, as a list of arguments over `{list}` and `{report}`, and its working directory                |
 
 - **A renamed repository:** a flake whose lock names an old name of `rewrite-inputs` gets a step even when nothing is behind, and the step points the input at the new repository under its new input name; `inputs`' predicate applies to the new name.
 - **A step's branch** renders `{name}`, `{step}`, `{dirs}` and `{inputs}`, and must be a valid branch name, unique among its repository's steps.
@@ -113,11 +120,67 @@ The target is a snapshot: every in-scope repository's tip and lock files, read o
 
 ### Steps
 
-- **Nodes are flakes,** a repository and a directory; an edge runs from a flake to each in-scope repository a direct input of its lock names.
-- **Behind:** an input is behind when the compare from its locked revision to its target changes a file outside `ignore-paths`.
-- **A flake gets a step** when a direct input is behind, or when the flake of a direct input has a step.
-- **Rounds:** a topological order, leaves first; a step is one repository's flakes in one round, and one pull request.
-- **A cycle** that `ignore-paths` leaves stops `plan` with exit 1, naming its edges, until `cut` names one.
+The steps are a pure function of the effective plan and the snapshot, `steps/derive-steps`.
+The snapshot is JSON: each manifest repository's `tip`, its default branch's, the tip of each other ref an input names under `refs`, which may be left out when none does, and, under `flakes`, the `flake.lock` of each flake directory at the tip, and `compares`, the files each compare from a locked revision to a tip changes.
+
+```json
+{
+  "repositories": {
+    "octo/gears": {
+      "tip": "<rev>",
+      "refs": { "release-1": "<rev>" },
+      "flakes": {
+        ".": { "nodes": { "root": {} }, "root": "root", "version": 7 }
+      }
+    }
+  },
+  "compares": [
+    {
+      "repository": "octo/gears",
+      "base": "<rev>",
+      "head": "<rev>",
+      "files": ["flake.lock"]
+    }
+  ]
+}
+```
+
+This example is `test/resources/snapshot-example.json`, which a test runs through `plan`.
+Each key under `flakes` is a directory relative to the repository's top, `.` for the top, and an input's `dir` is read the same way, a leading `./` dropped.
+
+- **Nodes are flakes,** a repository and a directory: the directories `flakes` lists, or, for `discover`, each one the snapshot holds a lock of, less `skip-flakes`.
+- **A direct input** is one the lock's root maps to a node key; one the root maps to a `follows` path moves only with the input it follows.
+- **An edge** runs from a flake to the flake a direct input names, its repository and `dir`, when `inputs` takes the repository after `rewrite-inputs`.
+  - An input naming its own flake, the same repository and directory, is a self-input: no edge, and current.
+    One naming another flake directory of its own repository is an edge.
+  - An input naming a directory under `ignore-paths` names a flake with no consumer: no edge.
+  - An input whose `original` names a `rev` is pinned to it: no edge, never behind, and its target is that revision, under a `rewrite-inputs` old name too.
+  - An input naming a `ref` other than its repository's default branch is measured against that ref's tip in `refs`, and its target stays that tip, as a cut edge's does, since no step merges into that ref.
+- **Behind:** an edge's input naming the flake in directory D is behind when the compare from its locked revision to its tip changes a file outside `ignore-paths` whose deepest flake directory is D, or that lies outside every flake directory of its repository, the directories the snapshot holds a lock of.
+  An input with `flake = false` takes the whole tree, so any changed file outside `ignore-paths` makes it behind.
+- **A flake gets a step** when an input is behind, when the flake of an input has a step through an edge `cut` doesn't name, or when an input names an old repository of `rewrite-inputs`, behind or not.
+- **Rounds:** a topological order, leaves first; a step is one repository's flakes in one round, and one pull request, its id `<owner>/<name>~<n>`, numbered in its repository in round order.
+- **Target:** each flake's own: its repository's snapshot tip, until a step changing that flake merges, then the latest such merge commit; a cut edge's target, and a non-default ref's, stays the snapshot tip, as does that of an input that is no edge, renamed or not, and a pinned input's is its revision.
+  A step changes the lock of each of its flake directories, and a path belongs to the deepest flake directory holding it, so a step changes its own flakes and no other.
+  A `flake = false` input's target is its repository's latest merged step of those it waits for.
+- **Needs:** a step needs, for each flake its inputs pin through an edge with no fixed target, the step changing that flake, the last and only one, so a consumer of one flake of a repository of several steps is bumped once, to that flake's target.
+  A `flake = false` input waits for every step of its repository whose flakes lie outside `ignore-paths`, since a step changing only ignored paths moves no target.
+  Each step also needs its own repository's steps of earlier rounds, which leaves the rounds as they are, so a repository's steps merge in round order, and the last of them a `flake = false` input waits for to merge is the step of the highest round, the one its `targets` names.
+- **A step's targets,** `{dir, input, target}` for each input of each of its flake directories, the target a revision or the repository and branch of the step whose merge it waits for, are what the journal's `snapshot` event holds of it; `steps/input-target` gives the revision each names once the steps it waits for merge.
+- **A cycle** among the flakes with steps stops `plan` with exit 1, naming its edges, until `cut` names one.
+  A cut cycle never settles: the cut edge's input stays at the snapshot tip while the step at its other end merges past it, so deriving again after the run finds it behind and gives a step again.
+- **A transitive node** naming a repository `inputs` takes is unreachable when its parent is unreached, at every depth: a parent that is a direct input that is a self-input, names an ignored directory, is pinned, is cut or names another ref, or a transitive parent naming no such repository or unreachable itself; no step updates it, and `plan` lists it.
+- **`plan --plan <file> --snapshot <file>`** takes the snapshot from the file, since the forge reader that takes it itself is not written yet.
+  - It prints each round as `Round <n>`, each of its steps as `<id> on <branch>`, each input as `<dir>: <name> from <repository>: <locked> → <target> (<reasons>)`, the target a revision or `the merge of <step>`, and each step's `needs:`.
+  - After the rounds come `Cut edges`, each `<flake> <dir> -> <repository> (input <name>)`, and `Unreachable nodes`, each `<flake> <dir>: <path> names <repository> at <locked>`; with no step, it prints `No step: no input is behind.`
+  - `--json` prints the same as data: `rounds`, `steps`, each with its `id`, `repository`, `number`, `round`, `dirs`, `inputs`, `flakes`, `needs`, `branch` and `targets`, `cut` and `unreachable`.
+  - A cycle prints its edges and a `cut:` entry naming one of them, and exits 1.
+  - A snapshot of the wrong shape exits 1, one line each: one that isn't a JSON object, `repositories` not an object, a repository with no `tip`, `refs` not mapping a ref to its tip, a `flakes` key that isn't a relative directory, a lock with no `nodes`, no root node or an input naming a node it lacks, or a compare lacking `repository`, `base`, `head` or `files`.
+  - A snapshot lacking a manifest repository, the tip of a ref an input names, the lock of a directory `flakes` lists, or a compare an input needs exits 1, one line each, such as `the snapshot has no compare of octo/d from d0 to d1, which the input d of octo/c . needs`.
+  - A snapshot that is missing, isn't JSON, or is named by a path holding a NUL byte, and a step branch the plan's template makes invalid or shared, are usage errors, exit 2.
+- **Limits:**
+  - Compares carry no `status`, GitHub's `ahead`, `behind`, `diverged` or `identical`, so the derivation reads only their files.
+  - An input locked at a head that diverged from its repository's tip, such as an orphaned head after a force-push, is measured by the compare's files as though it were behind.
 - **A step's phases:** a worktree on a new branch from the fetched default branch, `nix flake update --refresh <inputs>` in each flake directory, the check, one commit, a plain push, and the pull request through the PR body program's `sync`.
 
 ### The six commands
@@ -142,7 +205,7 @@ Each takes `--plan <file>`.
 - **The journal** is one JSON object a line, each written whole under an exclusive OS lock and read under a shared one, so no reader sees a line half written.
 - **A last line cut short** lacks its newline: a writer holding the exclusive lock finds it left by one that died, ends it and writes a `skipped` event naming its `line` before its own; a garbled line that ends in a newline is corruption.
 - **Reading:** any command reads the journal without writing to it; the run holding the run lock reports a cut line and marks it, and stops at any other unreadable line or any event the journal can't hold, naming the line.
-- **Events:** `snapshot` (the derivation it begins: each step's `id`, `repository`, `branch` and `targets`, the inputs and the revisions it brings them to), `phase` (a step's `worktree`, `rewrite`, `update`, `check`, `commit`, `push` or `pr`, `started` by a run's process id and process start time, or `done`), `opened` (with the commit), `merged` (with the merge commit), `failed`, `skipped`, `retried` and `adopted`.
+- **Events:** `snapshot` (the derivation it begins: each step's `id`, `repository`, `branch` and `targets`, each flake directory's inputs and the target it brings each to, a revision or the `repository` and `branch` of the step whose merge it waits for), `phase` (a step's `worktree`, `rewrite`, `update`, `check`, `commit`, `push` or `pr`, `started` by a run's process id and process start time, or `done`), `opened` (with the commit), `merged` (with the merge commit), `failed`, `skipped`, `retried` and `adopted`.
 - **A step's state** is a fold over its events, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
   - `pending` waits to run, with the phase it runs next, and is `ready` once each step it needs is `merged` or `skipped`.
   - `running` is a phase started by the run holding the run lock; a phase any other run started and never finished runs again.

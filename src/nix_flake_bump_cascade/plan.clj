@@ -344,7 +344,10 @@
        (let [c (first s)] (or (Character/isLetter (char c)) (= \_ c)))
        (every? #(or (Character/isLetterOrDigit (char %)) (#{\- \_ \'} %)) s)))
 
-(defn- relative-directory? [s]
+(defn relative-directory?
+  "Whether `s` is a directory relative to a repository's top, \".\" for
+  the top, with no empty, \".\" or \"..\" segment."
+  [s]
   (and (string? s)
        (or (= "." s)
            (and (seq s)
