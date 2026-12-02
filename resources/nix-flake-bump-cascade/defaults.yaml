@@ -73,8 +73,9 @@ inputs:
 # input.
 ignore-paths: []
 
-# An input that names its own flake's repository. "ignore", the only value:
-# it makes no step and counts as current.
+# An input that names its own flake, the same repository and directory.
+# "ignore", the only value: it makes no step and counts as current. An input
+# naming another flake directory of its own repository is an edge.
 self-inputs: ignore
 
 # The edges to cut in a cycle the ignored paths leave, each the consumer

@@ -8,7 +8,7 @@
 (defn- lines [& events] (str/join (map journal/event-line events)))
 
 (def ^:private snapshot
-  {:event "snapshot" :steps [{:id "a/b~0" :repository "a/b" :branch "bump-b" :targets [{:input "c" :target "r1"}]}]})
+  {:event "snapshot" :steps [{:id "a/b~0" :repository "a/b" :branch "bump-b" :targets [{:dir "." :input "c" :target "r1"}]}]})
 
 (def ^:private retried {:event "retried" :step "a/b~0"})
 
@@ -49,6 +49,8 @@
   (let [step {:id "a/b~0" :repository "a/b" :branch "bump-b" :targets []}
         whole [snapshot
                {:event "snapshot" :steps []}
+               {:event "snapshot" :steps [(assoc step :targets [{:dir "sub" :input "c" :target {:repository "a/c" :branch "bump-c"}}
+                                                                {:dir "." :input "c" :target "r1"}])]}
                {:event "phase" :step "a/b~0" :phase "rewrite" :status "started" :pid 7 :process-start "t"}
                {:event "phase" :step "a/b~0" :phase "check" :status "done"}
                {:event "opened" :step "a/b~0" :pr 3 :commit "c"}
@@ -61,6 +63,9 @@
         broken [{:event "snapshot"}
                 {:event "snapshot" :steps [(dissoc step :branch)]}
                 {:event "snapshot" :steps [(dissoc step :targets)]}
+                {:event "snapshot" :steps [(assoc step :targets [{:input "c" :target "r1"}])]}
+                {:event "snapshot" :steps [(assoc step :targets [{:dir "." :input "c" :target {:repository "a/c"}}])]}
+                {:event "snapshot" :steps [(assoc step :targets [{:dir "." :input "c" :target 7}])]}
                 {:event "snapshot" :steps [step (assoc step :branch "other")]}
                 {:event "snapshot" :steps [step (assoc step :id "a/b~1" :branch "BUMP-B" :repository "A/B")]}
                 {:event "phase" :step "a/b~0" :phase "deploy" :status "started" :pid 7 :process-start "t"}

@@ -26,8 +26,9 @@
 (def events
   "Each event the journal holds, and the keys it can't do without. A
   `snapshot` holds the derivation it begins: each step's `id`,
-  `repository`, `branch` and `targets`, each target an object naming an
-  input and the revision it is brought to."
+  `repository`, `branch` and `targets`, each target an object naming a
+  flake directory of the step, an input of it, and its target, a revision
+  or the `repository` and `branch` of the step whose merge it waits for."
   {"snapshot" [:steps]
    "phase" [:step :phase :status]
    "opened" [:step :pr :commit]
@@ -36,6 +37,17 @@
    "skipped" [:reason]
    "retried" [:step]
    "adopted" [:step :commit]})
+
+(defn- target?
+  "Whether `t` is a step's target: a flake directory `dir`, an `input`, and
+  its `target`, a revision or `{repository, branch}`."
+  [t]
+  (and (map? t)
+       (string? (:dir t))
+       (string? (:input t))
+       (let [v (:target t)]
+         (or (string? v)
+             (and (map? v) (string? (:repository v)) (string? (:branch v)))))))
 
 (defn- derivation-problems
   "What makes `steps`, a snapshot's derivation, one the journal can't hold."
@@ -46,8 +58,9 @@
      (for [{:keys [id repository branch targets] :as step} steps
            problem [(when-not (and (string? id) (string? repository) (string? branch))
                       (str "snapshot step " (pr-str step) " lacks an id, a repository or a branch"))
-                    (when-not (and (sequential? targets) (every? map? targets))
-                      (str "snapshot step " (pr-str id) "'s targets aren't a list of targets"))]
+                    (when-not (and (sequential? targets) (every? target? targets))
+                      (str "snapshot step " (pr-str id) "'s targets aren't a list of targets, each a dir, an input,"
+                           " and a target that is a revision or a repository and branch"))]
            :when problem]
        problem)
      (when-not (apply distinct? nil (map :id steps))

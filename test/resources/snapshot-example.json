@@ -1,0 +1,19 @@
+{
+  "repositories": {
+    "octo/gears": {
+      "tip": "<rev>",
+      "refs": { "release-1": "<rev>" },
+      "flakes": {
+        ".": { "nodes": { "root": {} }, "root": "root", "version": 7 }
+      }
+    }
+  },
+  "compares": [
+    {
+      "repository": "octo/gears",
+      "base": "<rev>",
+      "head": "<rev>",
+      "files": ["flake.lock"]
+    }
+  ]
+}

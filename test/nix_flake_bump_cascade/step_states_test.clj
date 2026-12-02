@@ -7,8 +7,8 @@
             [nix-flake-bump-cascade.journal :as journal]
             [nix-flake-bump-cascade.step-states :as step-states]))
 
-(def ^:private t1 [{:input "nixpkgs" :target "r1"}])
-(def ^:private t2 [{:input "nixpkgs" :target "r2"}])
+(def ^:private t1 [{:dir "." :input "nixpkgs" :target "r1"}])
+(def ^:private t2 [{:dir "." :input "nixpkgs" :target "r2"}])
 
 ;; A chain: the leaf `a`, `b` needing it, and `c` needing `b`.
 (def chain

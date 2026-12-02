@@ -25,9 +25,11 @@
         ["refs/heads/" "refs/tags/" ""]))
 
 (defn- directory
-  "A flake's directory as the plan names it: \".\" for the top."
+  "A flake's directory as the plan names it, its empty and \".\" segments
+  dropped, such as a leading \"./\" or a trailing \"/\": \".\" for the top."
   [dir]
-  (if (or (nil? dir) (= "" dir) (= "." dir)) "." (str/replace dir #"/+$" "")))
+  (let [segments (remove #{"" "."} (str/split (str dir) #"/"))]
+    (if (empty? segments) "." (str/join "/" segments))))
 
 (defn- owner-and-name
   "The `owner/name` of a URL path `/owner/name` or `/owner/name.git`, a
