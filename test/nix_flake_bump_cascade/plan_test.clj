@@ -39,6 +39,25 @@
 (defn- errors-of [data]
   (str/join "\n" (:errors (load-data data))))
 
+(defn- load-fixture
+  "Loads a plan file from `test/resources/plans/`, for a plan whose YAML
+  text is itself under test."
+  [file]
+  (plan-files/load-plan {:cwd (str (fs/cwd)) :home "/home" :plan-file (str "test/resources/plans/" file)}))
+
+(defn- fixture-text
+  "The text of a YAML document in `test/resources/plans/`."
+  [file]
+  (slurp (str "test/resources/plans/" file)))
+
+(defn- fixture-errors [file]
+  (str/join "\n" (:errors (load-fixture file))))
+
+(defn- are-fixture-errors [cases]
+  (doseq [[file expected] cases]
+    (testing file
+      (is (str/includes? (fixture-errors file) expected)))))
+
 (defn- are-errors [cases]
   (doseq [[data expected] cases]
     (testing (pr-str data)
@@ -75,7 +94,7 @@
       path)))
 
 (deftest every-key-of-the-defaults-file-has-a-comment
-  (is (= [["b"]] (uncommented-keys "# a\na: 1\nb: 2\n")) "the check finds a key with no comment")
+  (is (= [["b"]] (uncommented-keys (fixture-text "key-without-a-comment.yaml"))) "the check finds a key with no comment")
   (is (empty? (uncommented-keys (plan-files/defaults-text)))))
 
 ;; Every key the program reads is in the defaults file.
@@ -210,47 +229,119 @@
   (let [{:keys [config errors]} (load-data (assoc minimal "inputs" {"include" ["octo/gears"]}))]
     (is (nil? errors))
     (is (= ["octo/gears"] (get-in config ["inputs" "include"]))))
-  (let [{:keys [config errors]} (load-data (str (yaml-text minimal) "inputs:\n  include: null\n"))]
+  (let [{:keys [config errors]} (load-fixture "null-on-a-nullable-key.yaml")]
     (is (nil? errors))
     (is (nil? (get-in config ["inputs" "include"]))))
-  (is (str/includes? (errors-of (str (yaml-text minimal) "limits:\n  updates: null\n"))
+  (is (str/includes? (fixture-errors "null-on-a-key-that-takes-none.yaml")
                      "limits.updates must be set, not null")))
 
 ;; YAML.
 
-(def valid-text (yaml-text minimal))
-
 (deftest a-repeated-key-is-an-error-naming-it
   (testing "at the top"
-    (let [errors (errors-of (str valid-text "name: autumn\n"))]
+    (let [errors (fixture-errors "repeated-key-at-the-top.yaml")]
       (is (str/starts-with? errors "plan: "))
       (is (str/includes? errors "found duplicate key name"))))
   (testing "nested"
-    (is (str/includes? (errors-of (str valid-text "limits:\n  updates: 2\n  updates: 3\n"))
-                       "found duplicate key updates")))
+    (is (str/includes? (fixture-errors "repeated-key-nested.yaml") "found duplicate key updates")))
   (testing "in a manifest file"
-    (with-dir
-      (fn [dir]
-        (write-file dir "repos.yaml" (str "octo/widgets:\n  checkout: w\n  default-branch: main\n"
-                                          "  default-branch: master\n"))
-        (let [errors (str/join "\n" (:errors (load-in dir (write-file dir "plan.yaml" {"name" "spring" "repositories-from" "repos.yaml"}))))]
-          (is (str/starts-with? errors "repositories-from: "))
-          (is (str/includes? errors "found duplicate key default-branch")))))))
+    (let [errors (fixture-errors "repeated-key-in-a-manifest/plan.yaml")]
+      (is (str/starts-with? errors "repositories-from: "))
+      (is (str/includes? errors "found duplicate key default-branch")))))
 
 (deftest yaml-features-a-plan-needs-not-are-refused
-  (are-errors
-   [[(str valid-text "limits:\n  updates: &n 2\n") "limits.updates has an anchor at line"]
-    [(str valid-text "ignore-paths: &p [a]\nself-inputs: ignore\nskip-flakes:\n  default: *p\n") "has an anchor"]
-    [(str valid-text "limits:\n  updates: !!int 2\n") "limits.updates has a tag at line"]
-    [(str valid-text "limits: !!map\n  updates: 2\n") "has a tag"]
-    [(str valid-text "self-inputs: !ignore x\n") "could not determine a constructor for the tag !ignore"]
-    [(str valid-text "---\nname: autumn\n") "expected a single document"]
-    [(str valid-text "}\n") "expected <block end>"]
-    ["- a\n- b\n" "must hold a mapping, not [a, b]"]
-    ["" "must hold a mapping, not null"]]))
+  (are-fixture-errors
+   [["anchor-on-a-scalar.yaml" "limits.updates has an anchor at line 11"]
+    ["anchored-list-and-its-alias.yaml" "has an anchor"]
+    ["tag-on-a-scalar.yaml" "limits.updates has a tag at line 11"]
+    ["tag-on-a-block-mapping.yaml" "has a tag"]
+    ["unknown-tag.yaml" "could not determine a constructor for the tag !ignore"]
+    ["second-document.yaml" "expected a single document"]
+    ["stray-closing-brace.yaml" "expected <block end>"]
+    ["list-at-the-top.yaml" "must hold a mapping, not [a, b]"]
+    ["no-document.yaml" "must hold a mapping, not null"]]))
+
+(deftest merge-keys-are-refused
+  (are-fixture-errors
+   [["merge-key-of-an-anchored-mapping.yaml" "has a merge key, <<, at line 11, column 3; a plan takes no merge keys"]
+    ["merge-key-of-a-tagged-mapping.yaml" "has a merge key, <<, at line 11, column 3"]
+    ["merge-key-in-a-flow-mapping.yaml" "limits repeats a key; a plan takes no merge keys"]
+    ["merge-key-in-a-block-mapping.yaml" "has a merge key, <<, at line 11, column 3"]])
+  (testing "the anchor, the alias and the tag beside a merge key are refused too"
+    (is (= "a.b has an anchor at line 2, column 5; a plan takes no anchors or aliases"
+           (:error (plan/parse-yaml (fixture-text "anchor-on-a-flow-mapping-key.yaml")))))
+    (is (str/includes? (:error (plan/parse-yaml (fixture-text "anchor-and-alias-of-a-mapping.yaml")))
+                       "a plan takes no anchors or aliases"))
+    (is (str/includes? (:error (plan/parse-yaml (fixture-text "tag-on-a-mapping.yaml"))) "has a tag")))
+  (testing "a merge key's value never reaches the plan"
+    (is (nil? (:config (load-fixture "merge-key-in-a-flow-mapping.yaml"))))))
+
+(def merge-key-after-a-comment
+  "A plan's lines, a comment just before a merge key; YAML can't write a
+  line break other than a line feed inside a scalar, so these are joined
+  with each break in turn."
+  ["name: spring"
+   "repositories:"
+   "  octo/widgets: {checkout: /src/widgets, default-branch: main}"
+   "# a comment that the line break ends"
+   "limits:"
+   "  <<: {updates: 9}"
+   ""])
+
+(deftest every-yaml-line-break-ends-a-comment
+  (doseq [[label line-break] [["a carriage return" "\r"]
+                              ["a carriage return and a line feed" "\r\n"]
+                              ["a next line, U+0085" (str (char 0x85))]
+                              ["a line separator, U+2028" (str (char 0x2028))]
+                              ["a paragraph separator, U+2029" (str (char 0x2029))]]]
+    (testing label
+      (let [{:keys [config errors]} (load-data (str/join line-break merge-key-after-a-comment))]
+        (is (nil? config))
+        (is (str/includes? (str/join "\n" errors) "has a merge key, <<, at line 6, column 3"))))))
+
+(deftest a-complex-key-is-refused-by-name
+  (is (= "has a complex key, a mapping or a list, at line 2, column 3; a plan's keys are strings"
+         (:error (plan/parse-yaml (fixture-text "complex-key-at-the-top.yaml")))))
+  (is (str/includes? (:error (plan/parse-yaml (fixture-text "complex-key-nested.yaml")))
+                     "has a complex key, a mapping or a list, at line 3, column 5")))
+
+(deftest a-nan-reads-the-same-each-time
+  (testing "so the check that the marked and plain reads agree passes it"
+    (is (Double/isNaN (get-in (plan/parse-yaml (fixture-text "nan-in-limits.yaml")) [:data "limits" "updates"]))))
+  (testing "and the schema names it"
+    (is (str/ends-with? (fixture-errors "nan-in-limits.yaml")
+                        "limits.updates must be a positive integer, not .nan"))))
+
+(deftest flow-style-anchors-and-aliases-are-refused
+  (are-fixture-errors
+   [["anchor-and-alias-in-a-flow-list.yaml" "ignore-paths[0] has an anchor at line 10, column 16"]
+    ["anchor-on-a-flow-mapping-key-in-a-plan.yaml" "has an anchor at line 11, column 18"]
+    ["undefined-alias-in-a-flow-list.yaml" "found undefined alias a"]]))
+
+(deftest anchor-tag-and-merge-characters-inside-scalars-and-comments-are-text
+  (let [{:keys [config errors]} (load-fixture "indicators-inside-scalars-and-comments.yaml")]
+    (is (nil? errors))
+    (is (= "a & b * c ! d << e" (get-in config ["check" "default"])))
+    (is (= "- {input}: & * ! <<\n" (get-in config ["pull-request" "body"])))))
+
+(def ^:private byte-order-mark (str (char 0xFEFF)))
+
+(deftest a-byte-order-mark-is-the-start-of-the-text
+  (testing "so a comment right after it is a comment"
+    (is (nil? (:error (plan/parse-yaml (str byte-order-mark (fixture-text "indicators-in-a-first-line-comment.yaml")))))))
+  (testing "and no column"
+    (is (= "has a merge key, <<, at line 1, column 5; a plan takes no merge keys"
+           (:error (plan/parse-yaml (str byte-order-mark (fixture-text "merge-key-on-the-first-line.yaml"))))))))
+
+(deftest a-comment-may-follow-a-flow-indicator-or-a-closing-quote
+  (let [{:keys [config errors]} (load-fixture "comments-right-after-flow-indicators.yaml")]
+    (is (nil? errors))
+    (is (= ["a" "b"] (get config "ignore-paths")))
+    (is (= ["octo"] (get-in config ["inputs" "owners"])))
+    (is (= {"default" "make check" "repositories" {"octo/widgets" "make test"}} (get config "check")))))
 
 (deftest comments-are-allowed-in-a-plan-file
-  (is (nil? (:errors (load-data (str "# spring\n" valid-text "# end\n"))))))
+  (is (nil? (:errors (load-fixture "comments-before-and-after-a-plan.yaml")))))
 
 ;; Validation.
 
@@ -264,13 +355,13 @@
                      "limits.checks is no plan key")))
 
 (deftest bad-values-are-shown-as-the-file-wrote-them
-  (are-errors
-   [[(str valid-text "limits:\n  updates: 0\n") "limits.updates must be a positive integer, not 0"]
-    [(str valid-text "limits:\n  updates: 1.50\n") "limits.updates must be a positive integer, not 1.50"]
-    [(str valid-text "self-inputs: keep\n") "self-inputs must be one of ignore, not keep"]
-    [(str valid-text "self-inputs: \"keep\"\n") "self-inputs must be one of ignore, not \"keep\""]
-    [(str valid-text "inputs:\n  types: [tarball]\n") "inputs.types[0] must be one of github, git, not tarball"]
-    [(str/replace valid-text "name: spring" "name: no") "name must be a name of letters, digits, \".\", \"_\" and \"-\" that doesn't start with \".\", not no"]]))
+  (are-fixture-errors
+   [["updates-zero.yaml" "limits.updates must be a positive integer, not 0"]
+    ["updates-with-a-fraction.yaml" "limits.updates must be a positive integer, not 1.50"]
+    ["self-inputs-unknown.yaml" "self-inputs must be one of ignore, not keep"]
+    ["self-inputs-unknown-quoted.yaml" "self-inputs must be one of ignore, not \"keep\""]
+    ["input-type-unknown.yaml" "inputs.types[0] must be one of github, git, not tarball"]
+    ["name-read-as-a-boolean.yaml" "name must be a name of letters, digits, \".\", \"_\" and \"-\" that doesn't start with \".\" or \"-\", not no"]]))
 
 (deftest bad-values-are-named-with-their-file-and-key
   (are-errors
@@ -319,6 +410,7 @@
     [(assoc minimal "inputs" {"include" ["octo/gears" "Octo/Gears"]}) "inputs.include names octo/gears 2 times"]
     [(assoc minimal "inputs" {"exclude" ["octo/gears" "octo/gears"]}) "inputs.exclude names octo/gears 2 times"]
     [(assoc minimal "ignore-paths" ["a" "a"]) "ignore-paths names a 2 times"]
+    [(assoc minimal "ignore-paths" ["a" "a/"]) "ignore-paths names a 2 times"]
     [(assoc minimal "skip-flakes" {"default" ["a" "a"]}) "skip-flakes.default names a 2 times"]
     [(assoc minimal "cut" [{"flake" "octo/widgets" "dir" "." "input" "octo/gears"}
                            {"flake" "Octo/Widgets" "dir" "." "input" "octo/gears"}])
@@ -376,7 +468,38 @@
 
 (deftest two-repositories-sharing-a-checkout-are-refused
   (is (str/includes? (errors-of (assoc minimal "repositories" (assoc-in manifest ["octo/widgets" "checkout"] "/src/x/../gears")))
-                     "repositories.\"octo/widgets\".checkout is also the checkout of octo/gears")))
+                     "repositories.\"octo/widgets\".checkout is also the checkout of octo/gears"))
+  (is (str/includes? (errors-of (assoc minimal "repositories" (assoc-in manifest ["octo/widgets" "checkout"] "/SRC/Gears")))
+                     "repositories.\"octo/widgets\".checkout is also the checkout of octo/gears; checkouts compare without case"))
+  (is (str/includes? (errors-of (assoc minimal "repositories" (assoc-in manifest ["octo/widgets" "checkout"] "/src/gears/widgets")))
+                     "repositories.\"octo/widgets\".checkout is inside the checkout of octo/gears"))
+  (is (nil? (:errors (load-data (assoc minimal "repositories" (assoc-in manifest ["octo/widgets" "checkout"] "/src/gears-2")))))
+      "a checkout whose name extends another's is beside it, not inside"))
+
+(deftest a-string-that-is-no-path-is-refused-not-a-crash
+  (doseq [[file expected] [["nul-in-checkout.yaml" "repositories.\"octo/x\".checkout must be a path, not \"a\\0b\""]
+                           ["nul-in-merge-cwd.yaml" "merge.cwd must be a path, not \"a\\0b\""]
+                           ["nul-in-repositories-from.yaml" "repositories-from must be a path, not \"a\\0b\""]]]
+    (testing file
+      (is (str/includes? (str/join "\n" (:errors (load-fixture file))) expected))))
+  (is (= ["plan: \"a\\0b\" must be a path"]
+         (:errors (plan-files/load-plan {:cwd "/" :home "/" :plan-file "a\u0000b"}))))
+  (testing "nor is a directory"
+    (let [errors (str/join "\n" (:errors (load-fixture "nul-in-directories.yaml")))]
+      (is (str/includes? errors "flakes.default must be \"discover\" or a list of distinct directories relative to the repository's top, not [\"a\\0b\"]"))
+      (is (str/includes? errors "ignore-paths[0] must be a path relative to the repository's top, not \"c\\0d\""))
+      (is (str/includes? errors "cut[0].dir must be a directory relative to the repository's top, \".\" for the top, not \"e\\0f\""))))
+  (testing "nor is a command or a template"
+    (let [errors (fixture-errors "nul-in-commands-and-templates.yaml")]
+      (is (str/includes? errors "check.default must be a command, not \"make\\0check\""))
+      (is (str/includes? errors "merge.command[0] must be a template, not \"merge\\0it\""))
+      (is (str/includes? errors "pull-request.subject must be a template, not \"Bump\\0{inputs}\""))
+      (is (str/includes? errors "pull-request.body must be a template, not \"- {input}\\0\"")))))
+
+(deftest a-repositories-value-beside-repositories-from-is-refused
+  (are-errors
+   [[(assoc minimal "repositories" 5 "repositories-from" "repos.yaml") "repositories and repositories-from are both set"]
+    [(assoc minimal "repositories" true "repositories-from" "repos.yaml") "repositories and repositories-from are both set"]]))
 
 (deftest a-checkout-may-start-with-the-home-folder
   (with-dir
@@ -426,6 +549,9 @@
   (is (= {:repository "octo/gears" :input-names {"old-gears" "gears"} :renamed-from "octo/old-gears"}
          (plan/rewrite config "octo/old-gears")))
   (is (nil? (plan/rewrite config "octo/gears")))
+  (testing "the new name as the manifest spells it"
+    (let [config (:config (load-data (assoc minimal "rewrite-inputs" {"octo/old-gears" (rename "Octo/GEARS")})))]
+      (is (= "octo/gears" (:repository (plan/rewrite config "octo/old-gears"))))))
   (testing "the predicate applies to the new name"
     (is (nil? (plan/edge-repository (assoc-in config ["inputs" "exclude"] ["octo/gears"])
                                     {:type "github" :repository "octo/old-gears"})))
@@ -458,7 +584,59 @@
          (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "bump-{name}") steps)))
   (is (= ["gives step octo/widgets~1 the branch spring.lock, which isn't a valid branch name"]
          (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "{name}.lock")
-                                                 (take 1 steps))))))
+                                                 (take 1 steps)))))
+  (testing "compared without case"
+    (is (= ["gives steps octo/widgets~1 and octo/widgets~2 one branch, Bump-spring-root"]
+           (map :message (plan/check-step-branches
+                          (assoc-in config ["pull-request" "branch"] "{step}")
+                          [{:id "octo/widgets~1" :repository "octo/widgets" :number "Bump-spring-root" :dirs ["."] :inputs []}
+                           {:id "octo/widgets~2" :repository "Octo/Widgets" :number "bump-SPRING-root" :dirs ["."] :inputs []}]))))))
+
+(deftest a-step-branch-is-never-its-repository-s-default-branch
+  (is (= ["gives step octo/widgets~1 the branch Main, its repository's default branch"]
+         (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "Main") (take 1 steps)))))
+  (is (= ["gives step octo/gears~1 the branch master, its repository's default branch"]
+         (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "master") (drop 2 steps)))))
+  (testing "nor a branch that clashes with it as a ref, compared without case"
+    (doseq [[branch clash] [["Main/bump" "which git can't hold beside its repository's default branch, main"]
+                            ["heads/MAIN" "which git reads as its repository's default branch, main"]
+                            ["refs/heads/main" "which git reads as a full ref name"]
+                            ["refs/bump" "which git reads as a full ref name"]
+                            ["heads/bump" "which git can read as a ref under refs/"]
+                            ["Tags/v1" "which git can read as a ref under refs/"]
+                            ["remotes/origin/bump" "which git can read as a ref under refs/"]]]
+      (is (= [(str "gives step octo/widgets~1 the branch " branch ", " clash)]
+             (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] branch) (take 1 steps)))))))
+  (testing "nor one the default branch's name nests inside"
+    (let [nested (assoc-in config ["repositories" "octo/widgets" "default-branch"] "release/main")]
+      (is (= ["gives step octo/widgets~1 the branch release, which git can't hold beside its repository's default branch, release/main"]
+             (map :message (plan/check-step-branches (assoc-in nested ["pull-request" "branch"] "release") (take 1 steps)))))))
+  (is (empty? (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "main-bump") (take 1 steps)))
+      "a name that only starts with the default branch's is its own")
+  (testing "a repository with no default branch in the manifest has nothing to clash with"
+    (is (empty? (plan/check-step-branches config [(assoc (first steps) :id "octo/elsewhere~1" :repository "octo/elsewhere")])))
+    (is (= ["gives step octo/elsewhere~1 the branch refs/bump, which git reads as a full ref name"]
+           (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "refs/bump")
+                                                   [(assoc (first steps) :id "octo/elsewhere~1" :repository "octo/elsewhere")]))))))
+
+(deftest render-value-escapes-every-line-break
+  (is (= "\"a\\u2028b\\u2029c\"" (plan/render-value (str "a" (char 0x2028) "b" (char 0x2029) "c")))))
+
+(deftest names-starting-with-a-dash-and-head-are-refused
+  (is (not (plan/branch-name? "-x")))
+  (is (not (plan/branch-name? "HEAD")))
+  (testing "nor HEAD or the refs git keeps beside it, in any case"
+    (doseq [s ["head" "Head" "fetch_head" "ORIG_HEAD"]]
+      (is (not (plan/branch-name? s)) s))
+    (is (= ["gives step octo/widgets~1 the branch head, which isn't a valid branch name"]
+           (map :message (plan/check-step-branches (assoc-in config ["pull-request" "branch"] "head") (take 1 steps))))))
+  (is (plan/branch-name? "x-HEAD"))
+  (are-errors
+   [[(assoc minimal "name" "-spring") "name must be a name of letters"]
+    [(assoc minimal "repositories" (assoc-in manifest ["octo/gears" "default-branch"] "HEAD"))
+     "default-branch must be a branch name, not HEAD"]
+    [(assoc minimal "repositories" (assoc-in manifest ["octo/gears" "default-branch"] "-main"))
+     "default-branch must be a branch name, not -main"]]))
 
 ;; Showing the plan.
 
@@ -469,7 +647,7 @@
             {:keys [exit out]} (main/run ["plan" "--plan" "plan.yaml" "--show-config"] {:cwd dir :home dir})
             lines (str/split-lines out)]
         (is (= 0 exit))
-        (is (= (:config (load-in dir plan-file)) (yaml/parse-string out :keywords false :seq (fn [x] (vec x))))
+        (is (= (:config (load-in dir plan-file)) (yaml/parse-string out :keywords false))
             "the output reads back as the effective plan")
         (is (some #(= (str "  updates: 8  # plan: " plan-file) %) lines))
         (is (some #(= (str "name: spring  # plan: " plan-file) %) lines))
@@ -493,4 +671,8 @@
   (doseq [args [[] ["frob"] ["plan" "--show-config"] ["plan" "--plan"] ["plan" "--frobnicate"]
                 ["plan" "--plan" "p.yaml" "--show-config" "extra"]]]
     (testing (pr-str args)
-      (is (= 2 (:exit (main/run args {:cwd "/" :home "/"})))))))
+      (is (= 2 (:exit (main/run args {:cwd "/" :home "/"}))))))
+  (testing "--plan with its value missing before another option"
+    (let [{:keys [exit err]} (main/run ["plan" "--plan" "--show-config"] {:cwd "/" :home "/"})]
+      (is (= 2 exit))
+      (is (str/includes? err "Missing value for option --plan")))))

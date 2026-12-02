@@ -1,0 +1,9 @@
+# A name YAML reads as the boolean false, unquoted.
+name: no
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master

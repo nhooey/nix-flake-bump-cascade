@@ -1,0 +1,10 @@
+# A plan followed by a closing brace no flow mapping opened.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+}

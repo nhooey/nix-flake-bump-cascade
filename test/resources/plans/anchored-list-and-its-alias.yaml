@@ -1,0 +1,13 @@
+# An anchored list and its alias under another key.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+ignore-paths: &p [a]
+self-inputs: ignore
+skip-flakes:
+  default: *p

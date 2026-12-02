@@ -7,6 +7,7 @@
   come in as arguments, from `nix-flake-bump-cascade.plan-files`."
   (:require [clj-yaml.core :as yaml]
             [clojure.string :as str]
+            [clojure.walk :as walk]
             [nix-flake-bump-cascade.template :as template])
   (:import (java.nio.file Paths)))
 
@@ -107,6 +108,23 @@
   (and (string? k) (seq k)
        (every? #(or (Character/isLetterOrDigit (char %)) (#{\- \_} %)) k)))
 
+(def ^:private line-breaks
+  "YAML's line breaks, by code point, since a line or paragraph separator
+  can't sit in a source file without ending its line there."
+  (set (map char [0x0a 0x0d 0x85 0x2028 0x2029])))
+
+(defn line-break?
+  "Whether `c` ends a line in YAML as SnakeYAML reads it: a line feed, a
+  carriage return, a next line (U+0085), a line separator (U+2028) or a
+  paragraph separator (U+2029)."
+  [c]
+  (contains? line-breaks c))
+
+(defn- needs-escape?
+  "Whether `c` can't stand as itself in a one-line double-quoted scalar."
+  [c]
+  (or (Character/isISOControl (char c)) (line-break? c)))
+
 (defn- double-quoted
   "A string as a YAML double-quoted scalar."
   [s]
@@ -117,7 +135,8 @@
                           \newline "\\n"
                           \tab "\\t"
                           \return "\\r"
-                          %)
+                          \u0000 "\\0"
+                          (if (needs-escape? %) (format "\\u%04x" (int %)) %))
                        s))
        "\""))
 
@@ -137,9 +156,10 @@
 
 (defn render-value
   "A value as YAML on one line: a string quoted only when YAML needs it,
-  null as `null`, and a list or mapping in flow style."
+  and double-quoted with escapes when it holds a control character or a
+  line break, null as `null`, and a list or mapping in flow style."
   [v]
-  (if (and (string? v) (str/includes? v "\n"))
+  (if (and (string? v) (some needs-escape? v))
     (double-quoted v)
     (str/trim-newline
      (yaml/generate-string v :dumper-options {:flow-style :flow :split-lines false}))))
@@ -164,7 +184,10 @@
 (defn- walk-node
   "The plain data under a marked node, mappings as maps with their keys as
   written and sequences as vectors, and each node with its path, its start
-  and its end; a key's node is marked `:key?`."
+  and its end; a key's node is marked `:key?`, and a scalar's `:scalar?`.
+  `:repeats` holds the path of each mapping that holds a key twice, as a
+  merge key can leave it, and `:complex-keys` the start of each key that is
+  a mapping or a sequence."
   [node path]
   (let [v (:unmark node)
         here {:path path :start (:start node) :end (:end node)}]
@@ -172,17 +195,37 @@
       (map? v)
       (let [children (for [[k-node v-node] v
                            :let [k (:unmark k-node)]]
-                       [k {:path (conj path k) :key? true :start (:start k-node) :end (:end k-node)}
-                        (walk-node v-node (conj path k))])]
+                       [k {:path (conj path k) :key? true :scalar? true :start (:start k-node) :end (:end k-node)}
+                        (walk-node v-node (conj path k))])
+            complex (for [[k-node _] v :when (coll? (:unmark k-node))] (:start k-node))]
         {:data (into {} (map (fn [[k _ child]] [k (:data child)])) children)
-         :nodes (into [here] (mapcat (fn [[_ key-node child]] (cons key-node (:nodes child)))) children)})
+         :nodes (into [here] (mapcat (fn [[_ key-node child]] (cons key-node (:nodes child)))) children)
+         :repeats (cond-> (vec (mapcat (comp :repeats #(nth % 2)) children))
+                    (< (count (distinct (map first children))) (count children)) (conj path))
+         :complex-keys (into (vec complex) (mapcat (comp :complex-keys #(nth % 2))) children)})
 
       (or (sequential? v) (set? v))
       (let [children (map-indexed (fn [i n] (walk-node n (conj path i))) v)]
         {:data (mapv :data children)
-         :nodes (into [here] (mapcat :nodes) children)})
+         :nodes (into [here] (mapcat :nodes) children)
+         :repeats (vec (mapcat :repeats children))
+         :complex-keys (vec (mapcat :complex-keys children))})
 
-      :else {:data v :nodes [here]})))
+      :else {:data v :nodes [(assoc here :scalar? true)] :repeats [] :complex-keys []})))
+
+(defn- plain
+  "Parsed YAML as plain data: maps, and sequences as vectors."
+  [v]
+  (cond
+    (map? v) (into {} (map (fn [[k x]] [k (plain x)])) v)
+    (or (sequential? v) (set? v)) (mapv plain v)
+    :else v))
+
+(defn- comparable
+  "`v` with each NaN, which equals nothing, as `::nan`, so that two reads
+  of one text compare equal."
+  [v]
+  (walk/postwalk #(if (and (double? %) (Double/isNaN %)) ::nan %) v))
 
 (defn- offset
   "The `char` offset in `text` of a SnakeYAML mark's index, which counts
@@ -206,26 +249,105 @@
         \! (str what "a tag at " (position start) "; a plan takes no tags")
         nil))))
 
+(def ^:private byte-order-mark (char 0xFEFF))
+
+(defn- text-start
+  "The offset where `text`'s content starts: after a byte order mark,
+  which SnakeYAML reads as no character of the first line."
+  [^String text]
+  (if (and (seq text) (= byte-order-mark (.charAt text 0))) 1 0))
+
+(defn- line-and-column
+  "The position of `text`'s character at `i`, as `{:line :column}`, both
+  counted from 0, each line break ending a line as SnakeYAML's marks count
+  them, a carriage return and a line feed together one break."
+  [^String text i]
+  (loop [j (text-start text), line 0, line-start (text-start text)]
+    (if (>= j i)
+      {:line line :column (.codePointCount text (int line-start) (int i))}
+      (let [c (.charAt text j)]
+        (cond
+          (and (= \return c) (< (inc j) (count text)) (= \newline (.charAt text (inc j))))
+          (recur (+ j 2) (inc line) (+ j 2))
+          (line-break? c) (recur (inc j) (inc line) (inc j))
+          :else (recur (inc j) line line-start))))))
+
+(defn- next-line-break
+  "The offset of the first line break in `text` at or after `i`, or the
+  text's length."
+  [^String text i]
+  (or (some #(when (line-break? (.charAt text %)) %) (range i (count text)))
+      (count text)))
+
+(defn- comment-start?
+  "Whether the `#` at `i`, outside every scalar, starts a comment, as it
+  does at the start of the text or after a space, a tab, a line break, a
+  flow indicator or a closing quote."
+  [^String text i]
+  (or (= i (text-start text))
+      (let [p (.charAt text (dec i))]
+        (or (contains? #{\space \tab \[ \] \{ \} \, \" \'} p) (line-break? p)))))
+
+(defn- structure-error
+  "The first anchor, alias, tag or merge key in `text` outside the spans of
+  its scalars `nodes` and its comments, as an error, or nil. A merge key's
+  mapping is folded into its parent, and an alias into its anchor's node,
+  so neither leaves a node of its own to find."
+  [^String text nodes]
+  (let [spans (reduce (fn [m {:keys [start end]}]
+                        (let [from (offset text (:index start))]
+                          (assoc m from (max (get m from from) (offset text (:index end))))))
+                      {}
+                      (filter :scalar? nodes))
+        n (count text)
+        at (fn [i what why] (str "has " what " at " (position (line-and-column text i)) "; " why))]
+    (loop [i 0]
+      (when (< i n)
+        (let [span-end (get spans i i)
+              c (.charAt text i)]
+          (cond
+            (> span-end i) (recur span-end)
+            (and (= \# c) (comment-start? text i)) (recur (next-line-break text i))
+            (= \& c) (at i "an anchor" "a plan takes no anchors or aliases")
+            (= \* c) (at i "an alias" "a plan takes no anchors or aliases")
+            (= \! c) (at i "a tag" "a plan takes no tags")
+            (and (= \< c) (< (inc i) n) (= \< (.charAt text (inc i)))) (at i "a merge key, <<," "a plan takes no merge keys")
+            :else (recur (inc i))))))))
+
 (defn parse-yaml
-  "Parses `text`, one YAML document, into `{:data :nodes :texts}`, `:texts`
-  holding each value's source text by path, or `{:error}`. A repeated key,
-  an anchor, an alias, a tag and a second document are errors."
+  "Parses `text`, one YAML document, into `{:data :nodes :texts}`, or
+  `{:error}`. `:data` is the document with its keys as written, `:nodes`
+  each node's path, start and end, and `:texts` each value's source text
+  by path, nil for a value that spans lines. A repeated key, a key that is
+  a mapping or a list, an anchor, an alias, a tag, a merge key, a second
+  document and text that isn't YAML are errors. An empty document is
+  `{:data nil}`."
   [^String text]
   (try
-    (let [options [:keywords false :allow-duplicate-keys false]]
-      (if (nil? (apply yaml/parse-string text options))
+    (let [options [:keywords false :allow-duplicate-keys false]
+          unmarked (apply yaml/parse-string text options)]
+      (if (nil? unmarked)
         {:data nil :nodes [] :texts {}}
-        (let [{:keys [data nodes]} (walk-node (apply yaml/parse-string text :mark true options) [])
-              refused (keep #(refused-feature text %) nodes)]
-          (if (seq refused)
-            {:error (first refused)}
+        (let [{:keys [data nodes repeats complex-keys]} (walk-node (apply yaml/parse-string text :mark true options) [])
+              refused (concat (for [start complex-keys]
+                                (str "has a complex key, a mapping or a list, at " (position start)
+                                     "; a plan's keys are strings"))
+                              (keep #(refused-feature text %) nodes)
+                              (for [path repeats]
+                                (str (when (seq path) (str (path-string path) " ")) "repeats a key; a plan takes no merge keys")))
+              structure (structure-error text nodes)]
+          (cond
+            (seq refused) {:error (first refused)}
+            structure {:error structure}
+            (not= (comparable data) (comparable (plain unmarked))) {:error "reads differently through a merge key; a plan takes no merge keys"}
+            :else
             {:data data
              :nodes nodes
              :texts (into {}
                           (for [{:keys [path start end key?]} nodes
                                 :when (not key?)
                                 :let [s (subs text (offset text (:index start)) (offset text (:index end)))]]
-                            [path (when-not (str/includes? s "\n") s)]))}))))
+                            [path (when-not (some line-break? s) s)]))}))))
     (catch Exception e
       {:error (yaml-error (ex-message e))})))
 
@@ -243,14 +365,19 @@
 
 (defn absolute-path
   "`path` made absolute against `base`, `~` and a leading `~/` meaning
-  `home`, and normalized."
+  `home`, and normalized; nil for a string that is no path, such as one
+  holding a NUL."
   [base home path]
   (let [expanded (cond
                    (= "~" path) home
                    (str/starts-with? path "~/") (str home (subs path 1))
-                   :else path)
-        p (Paths/get expanded (make-array String 0))]
-    (str (.normalize (if (.isAbsolute p) p (Paths/get base (into-array String [expanded])))))))
+                   :else path)]
+    (try
+      (let [p (Paths/get expanded (make-array String 0))]
+        (str (.normalize (if (.isAbsolute p) p (Paths/get base (into-array String [expanded]))))))
+      ;; java.nio.file.InvalidPathException, which babashka names only by
+      ;; its superclass.
+      (catch IllegalArgumentException _ nil))))
 
 (defn parent-dir [path]
   (str (.getParent (Paths/get path (make-array String 0)))))
@@ -330,7 +457,7 @@
   (and (string? s) (seq s) (every? name-char? s) (not (#{"." ".."} s))))
 
 (defn- run-name? [s]
-  (and (github-name? s) (not (str/starts-with? s "."))))
+  (and (github-name? s) (not (str/starts-with? s ".")) (not (str/starts-with? s "-"))))
 
 (defn repository-name?
   "Whether `s` is an `owner/name`."
@@ -346,9 +473,10 @@
 
 (defn relative-directory?
   "Whether `s` is a directory relative to a repository's top, \".\" for
-  the top, with no empty, \".\" or \"..\" segment."
+  the top, with no NUL and no empty, \".\" or \"..\" segment."
   [s]
   (and (string? s)
+       (not (str/includes? s "\u0000"))
        (or (= "." s)
            (and (seq s)
                 (not (str/starts-with? s "/"))
@@ -363,10 +491,13 @@
        (relative-directory? (strip-trailing-slash s))))
 
 (defn branch-name?
-  "Whether `s` is a valid branch name, by `git check-ref-format`'s rules."
+  "Whether `s` is a valid branch name, by `git check-ref-format --branch`'s
+  rules, and not `HEAD`, `FETCH_HEAD` or `ORIG_HEAD`, compared without
+  case, since a filesystem that ignores case holds one file for both."
   [s]
   (and (string? s) (seq s)
-       (not= "@" s)
+       (not (#{"@" "head" "fetch_head" "orig_head"} (lower s)))
+       (not (str/starts-with? s "-"))
        (not-any? #(or (Character/isISOControl (char %))
                       (Character/isWhitespace (char %))
                       (#{\~ \^ \: \? \* \[ \\} %))
@@ -376,16 +507,22 @@
        (not-any? #(str/ends-with? s %) ["/" "." ".lock"])
        (not-any? #(or (str/starts-with? % ".") (str/ends-with? % ".lock")) (str/split s #"/"))))
 
+(defn- has-nul?
+  "Whether the string `s` holds a NUL, which no path, argument or text git
+  or a shell takes can hold."
+  [s]
+  (str/includes? s (str (char 0))))
+
 (def ^:private string-kinds
-  {:run-name [run-name? "a name of letters, digits, \".\", \"_\" and \"-\" that doesn't start with \".\""]
+  {:run-name [run-name? "a name of letters, digits, \".\", \"_\" and \"-\" that doesn't start with \".\" or \"-\""]
    :repository [repository-name? "an \"owner/name\""]
    :owner [github-name? "an owner's name"]
    :input-name [input-name? "a flake input's name"]
    :directory [relative-directory? "a directory relative to the repository's top, \".\" for the top"]
    :ignore-path [ignore-path? "a path relative to the repository's top"]
-   :path [#(and (string? %) (seq %)) "a path"]
+   :path [#(and (string? %) (seq %) (not (str/includes? % "\u0000"))) "a path"]
    :branch [branch-name? "a branch name"]
-   :command [#(and (string? %) (not (str/blank? %))) "a command"]
+   :command [#(and (string? %) (not (str/blank? %)) (not (has-nul? %))) "a command"]
    :flakes [#(or (= "discover" %) (and (vector? %) (every? relative-directory? %) (apply distinct? "" %)))
             "\"discover\" or a list of distinct directories relative to the repository's top"]})
 
@@ -399,7 +536,7 @@
     (when-not (ok? v) (wrong path expected v))))
 
 (defn- check-template [spec v path]
-  (if-not (string? v)
+  (if (or (not (string? v)) (has-nul? v))
     (wrong path "a template" v)
     (let [parsed (template/parse v)]
       (if (:error parsed)
@@ -411,10 +548,11 @@
 
 (defn- identity-of
   "What two values of `spec` are compared by: repository and owner names
-  without case."
+  without case, and ignored paths without a trailing slash."
   [spec v]
   (case (:kind spec)
     (:repository :owner) (if (string? v) (lower v) v)
+    :ignore-path (if (string? v) (strip-trailing-slash v) v)
     :record (if (map? v) (into {} (map (fn [[k x]] [k (identity-of (get-in spec [:keys k]) x)])) v) v)
     v))
 
@@ -505,12 +643,12 @@
 
 (defn rewrite
   "The rename `rewrite-inputs` gives `repo`, as `{:renamed-from :repository
-  :input-names}`, or nil."
+  :input-names}`, `:repository` spelt as the manifest spells it, or nil."
   [config repo]
   (some (fn [[old entry]]
           (when (= (lower old) (lower repo))
             {:renamed-from old
-             :repository (get entry "repository")
+             :repository (or (manifest-repository config (get entry "repository")) (get entry "repository"))
              :input-names (get entry "input-names")}))
         (value config "rewrite-inputs")))
 
@@ -581,15 +719,46 @@
   [config step]
   (template/render (template/parse (value config "pull-request" "branch")) (branch-fields config step)))
 
+(defn- default-branch-clash
+  "How `branch` clashes with the default branch `default`, compared without
+  case, or nil, and nil for a nil `default`: as the same branch, as one git
+  can't hold beside it, one inside the other's name, or as a name git reads
+  as the default branch, `heads/<default>`."
+  [branch default]
+  (when default
+    (let [b (lower branch), d (lower default)]
+      (cond
+        (= b d) "its repository's default branch"
+        (or (str/starts-with? b (str d "/")) (str/starts-with? d (str b "/")))
+        (str "which git can't hold beside its repository's default branch, " (render-value default))
+        (= b (str "heads/" d)) (str "which git reads as its repository's default branch, " (render-value default))))))
+
+(defn- ref-name-clash
+  "How `branch`, compared without case, reads to git as another ref's
+  name, or nil: one starting with `refs/` as a full ref name, and one
+  starting with `heads/`, `tags/` or `remotes/` as a name under `refs/`."
+  [branch]
+  (let [b (lower branch)]
+    (cond
+      (str/starts-with? b "refs/") "which git reads as a full ref name"
+      (some #(str/starts-with? b %) ["heads/" "tags/" "remotes/"]) "which git can read as a ref under refs/")))
+
 (defn check-step-branches
-  "Each step whose rendered branch isn't a valid branch name, or is another
-  step's of its repository, compared without case, as `{:path :message}`."
+  "Each step whose rendered branch isn't a valid branch name, clashes with
+  its repository's default branch, or is another step's of its repository,
+  each compared without case, as `{:path :message}`."
   [config steps]
   (let [branches (map (fn [step] [step (step-branch config step)]) steps)]
     (concat
      (for [[{:keys [id]} branch] branches :when (not (branch-name? branch))]
        {:path ["pull-request" "branch"]
         :message (str "gives step " id " the branch " (render-value branch) ", which isn't a valid branch name")})
+     (for [[{:keys [id repository]} branch] branches
+           :let [clash (or (default-branch-clash branch (get (by-repository (manifest config) repository) "default-branch"))
+                           (ref-name-clash branch))]
+           :when clash]
+       {:path ["pull-request" "branch"]
+        :message (str "gives step " id " the branch " (render-value branch) ", " clash)})
      (for [group (vals (group-by (fn [[step branch]] [(lower (:repository step)) (lower branch)]) branches))
            :when (< 1 (count group))]
        {:path ["pull-request" "branch"]
@@ -614,12 +783,16 @@
        [{:path ["name"] :message "must be set: it names the run's state folder" :blame :plan}])
      (when (empty? (manifest config))
        [{:path ["repositories"] :message "must list a repository, inline or through repositories-from" :blame :plan}])
-     (for [group (vals (group-by (comp #(get % "checkout") val) (manifest config)))
-           :when (< 1 (count group))
-           :let [[first-repo & others] (sort (map key group))]
-           repo others]
-       {:path ["repositories" repo "checkout"]
-        :message (str "is also the checkout of " first-repo)})
+     (let [checkouts (sort (for [[repo entry] (manifest config)] [repo (lower (get entry "checkout"))]))]
+       (for [[repo checkout] checkouts
+             [other other-checkout] checkouts
+             :when (not= repo other)
+             :let [same? (= checkout other-checkout)
+                   inside? (str/starts-with? checkout (str (strip-trailing-slash other-checkout) "/"))]
+             :when (or (and same? (pos? (compare repo other))) inside?)]
+         {:path ["repositories" repo "checkout"]
+          :message (str (if same? "is also the checkout of " "is inside the checkout of ") other
+                        "; checkouts compare without case")}))
      (for [[k overrides] [["flakes" (value config "flakes" "repositories")]
                           ["skip-flakes" (value config "skip-flakes" "repositories")]
                           ["check" (value config "check" "repositories")]]
@@ -664,13 +837,14 @@
       (absolute-path plan-dir home from))))
 
 (defn- resolve-checkouts
-  "A manifest with each string checkout made absolute against `dir`."
+  "A manifest with each checkout that is a path made absolute against
+  `dir`; validation refuses any other."
   [repositories dir home]
   (if (map? repositories)
     (into {}
           (map (fn [[repo entry]]
                  [repo (if (and (map? entry) (string? (get entry "checkout")) (seq (get entry "checkout")))
-                         (update entry "checkout" #(absolute-path dir home %))
+                         (update entry "checkout" #(or (absolute-path dir home %) %))
                          entry)]))
           repositories)
     repositories))
@@ -693,7 +867,9 @@
   [{:keys [defaults plan manifest plan-path home]}]
   (let [plan-dir (parent-dir plan-path)
         plan-data (:data plan)
-        both? (and (some? (get plan-data "repositories-from")) (seq (get plan-data "repositories")))]
+        both? (and (some? (get plan-data "repositories-from"))
+                   (contains? plan-data "repositories")
+                   (not= {} (get plan-data "repositories")))]
     (cond
       (:error defaults) {:errors [(:error defaults)]}
       (:error plan) {:errors [(:error plan)]}
@@ -712,7 +888,7 @@
             {:keys [config origins texts]} (merge-layers (remove nil? [defaults plan-layer manifest-layer]))
             cwd (get-in config ["merge" "cwd"])
             config (cond-> config
-                     (and (string? cwd) (seq cwd)) (assoc-in ["merge" "cwd"] (absolute-path plan-dir home cwd)))
+                     (and (string? cwd) (seq cwd)) (assoc-in ["merge" "cwd"] (or (absolute-path plan-dir home cwd) cwd)))
             schema-errors (check-value schema config [])
             errors (if (seq schema-errors) schema-errors (check-references config))]
         (if (seq errors)

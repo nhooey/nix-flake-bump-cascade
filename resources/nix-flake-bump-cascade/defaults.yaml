@@ -5,9 +5,10 @@
 # whole. null gives no value to a key whose comment says it takes null, and
 # is an error on any other key.
 # A key this file doesn't list, where it lists keys, is a usage error, and so
-# is a repeated key, an anchor, an alias, a tag or a second document.
-# YAML reads an unquoted yes, no, on or off as a boolean, so quote such a
-# string.
+# is a repeated key, a complex key (a mapping or a list), an anchor, an alias,
+# a tag, a merge key (<<) or a second document.
+# YAML reads an unquoted yes, no, on or off as a boolean, an unquoted number
+# such as 2024 as a number, and a bare ~ as null, so quote such a string.
 # Repository names, "owner/name", compare without case everywhere.
 # `nix-flake-bump-cascade plan --show-defaults` prints this file, and
 # `nix-flake-bump-cascade plan --plan <file> --show-config` the merged plan,
@@ -15,12 +16,16 @@
 
 # The run's name, which names its state folder,
 # ${XDG_STATE_HOME:-~/.local/state}/nix-flake-bump-cascade/<name>/.
-# Letters, digits, ".", "_" and "-", not starting with ".". Every plan sets it.
+# Letters, digits, ".", "_" and "-", not starting with "." or "-". Every plan
+# sets it.
 name: null
 
 # The manifest: each repository by "owner/name", with its checkout, a path
 # absolute, relative to the plan file's folder or starting with "~/", and its
-# default branch. No two repositories share a checkout. For example:
+# default branch, a valid branch name that isn't HEAD, FETCH_HEAD or
+# ORIG_HEAD in any case and doesn't start with "-". No two repositories share
+# a checkout, and none is inside another's, checkouts compared without case.
+# For example:
 #   octo/widgets:
 #     checkout: ../widgets
 #     default-branch: main
@@ -108,10 +113,15 @@ check:
 # The templates of a step's pull request. A field is a name in braces, and
 # "{{" and "}}" stand for a literal "{" and "}".
 pull-request:
-  # The branch, unique among the repository's steps and a valid branch name
-  # once rendered, over {name}, the run's name, {step}, the step's number in
-  # its repository, {dirs}, its flake directories, "root" for the top and "-"
-  # for "/", and {inputs}, its input names; each list is joined by "-".
+  # The branch over {name}, the run's name, {step}, the step's number in its
+  # repository, {dirs}, its flake directories, "root" for the top and "-" for
+  # "/", and {inputs}, its input names; each list is joined by "-". Once
+  # rendered it is a valid branch name that isn't HEAD, FETCH_HEAD or ORIG_HEAD
+  # in any case and doesn't start with "-", and, compared without case, unique
+  # among the repository's steps, not the repository's default branch, not a
+  # name either of the two nests inside, such as "main/x" beside "main", and
+  # not starting with "refs/", "heads/", "tags/" or "remotes/", which git
+  # reads as other refs' names.
   branch: bump-flake-inputs-{name}-{dirs}
   # The commit's subject and the pull request's title, over {inputs}: the
   # step's input names joined by ", ".

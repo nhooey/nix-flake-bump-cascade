@@ -1,0 +1,4 @@
+# A YAML document, not a plan: a mapping as a key, inside a mapping.
+limits:
+  ? {a: 1}
+  : c

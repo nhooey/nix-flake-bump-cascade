@@ -30,12 +30,13 @@
   defaults, with the manifest file it names, `~` meaning `home`; returns
   what `nix-flake-bump-cascade.plan/effective-plan` does."
   [{:keys [cwd home plan-file]}]
-  (let [plan-path (plan/absolute-path cwd home plan-file)
-        plan-layer (file-layer "plan" plan-path)
-        manifest-path (when-not (:error plan-layer)
-                        (plan/manifest-file plan-layer (plan/parent-dir plan-path) home))]
-    (plan/effective-plan {:defaults (defaults-layer)
-                          :plan plan-layer
-                          :manifest (when manifest-path (file-layer "repositories-from" manifest-path))
-                          :plan-path plan-path
-                          :home home})))
+  (if-let [plan-path (plan/absolute-path cwd home plan-file)]
+    (let [plan-layer (file-layer "plan" plan-path)
+          manifest-path (when-not (:error plan-layer)
+                          (plan/manifest-file plan-layer (plan/parent-dir plan-path) home))]
+      (plan/effective-plan {:defaults (defaults-layer)
+                            :plan plan-layer
+                            :manifest (when manifest-path (file-layer "repositories-from" manifest-path))
+                            :plan-path plan-path
+                            :home home}))
+    {:errors [(str "plan: " (plan/render-value plan-file) " must be a path")]}))

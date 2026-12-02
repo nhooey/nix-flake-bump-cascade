@@ -1,0 +1,11 @@
+# inputs.types listing a type the program doesn't read.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+inputs:
+  types: [tarball]

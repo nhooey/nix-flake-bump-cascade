@@ -1,0 +1,3 @@
+# A YAML document, not a plan: an anchored mapping and its alias.
+a: &per {b: 1}
+c: *per

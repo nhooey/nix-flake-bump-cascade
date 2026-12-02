@@ -1,0 +1,10 @@
+# An alias to an anchor the document never sets.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+ignore-paths: [x, *a]

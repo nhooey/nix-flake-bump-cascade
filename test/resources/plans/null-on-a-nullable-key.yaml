@@ -1,0 +1,11 @@
+# A null on inputs.include, which takes it.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+inputs:
+  include: null

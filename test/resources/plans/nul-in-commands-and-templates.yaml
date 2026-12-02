@@ -1,0 +1,14 @@
+# A check command, a merge command's argument, a subject and a body, each
+# holding a NUL, which YAML writes only as a double-quoted escape.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+check:
+  default: "make\0check"
+merge:
+  command: ["merge\0it"]
+pull-request:
+  subject: "Bump\0{inputs}"
+  body: "- {input}\0"

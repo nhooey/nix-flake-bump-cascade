@@ -1,0 +1,17 @@
+# A flake directory, an ignored path and a cut edge's directory, each holding
+# a NUL, which YAML writes only as a double-quoted escape.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: main
+flakes:
+  default: ["a\0b"]
+ignore-paths: ["c\0d"]
+cut:
+  - flake: octo/widgets
+    dir: "e\0f"
+    input: octo/gears

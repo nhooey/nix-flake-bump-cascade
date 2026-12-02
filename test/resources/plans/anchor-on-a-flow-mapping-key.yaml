@@ -1,0 +1,2 @@
+# A YAML document, not a plan: an anchor on a key in a flow mapping.
+a: {&per b: 1}

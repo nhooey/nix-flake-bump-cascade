@@ -1,0 +1,9 @@
+# A merge command's working directory holding a NUL, which YAML writes only
+# as a double-quoted escape.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+merge:
+  cwd: "a\0b"

@@ -1,0 +1,4 @@
+# A manifest file's path holding a NUL, which YAML writes only as a
+# double-quoted escape.
+name: spring
+repositories-from: "a\0b"
