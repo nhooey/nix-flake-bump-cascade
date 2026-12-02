@@ -8,7 +8,7 @@
    [nix-flake-bump-cascade.harness.lock :as lock]
    [nix-flake-bump-cascade.harness.stub.sync :as sync]))
 
-(def ^:private empty-lock (lock/write-lock (lock/lock-file {})))
+(def ^:private empty-lock (lock/write-lock lock/empty-lock))
 
 (deftest arguments-are-parsed-as-the-real-program-parses-them
   (is (= {:mode "sync" :opts {:repo "o/n" :head "b"}} (sync/parse-args ["--repo" "o/n" "--head=b"])))

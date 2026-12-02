@@ -63,9 +63,11 @@
               text (String. (.decode (Base64/getMimeDecoder) ^String (get file "content")) "UTF-8")]
           (is (= "base64" (get file "encoding")))
           (is (= pinned (get-in (lock/read-lock text) ["nodes" "leaf" "locked" "rev"])))))
-      (testing "a directory's entries"
-        (is (= #{"README.md" "flake.lock" "flake.nix" "lib.nix"}
-               (set (map #(get % "path") (gh-json w "api" "repos/o/leaf/contents/"))))))
+      (testing "a directory's entries, a flake without inputs having no lock, as Nix writes none"
+        (is (= #{"README.md" "flake.nix" "lib.nix"}
+               (set (map #(get % "path") (gh-json w "api" "repos/o/leaf/contents/")))))
+        (is (= #{"README.md" "flake.lock" "flake.nix"}
+               (set (map #(get % "path") (gh-json w "api" "repos/o/mid/contents/"))))))
       (testing "raw content"
         (is (= "{ }\n" (:out (gh w "api" "repos/o/leaf/contents/lib.nix" "-H" "Accept: application/vnd.github.raw")))))
       (testing "a compare from the pinned revision to the tip"
@@ -75,15 +77,21 @@
           (is (= [tip] (map #(get % "sha") (get compare "commits"))))
           (is (= [{"filename" "lib.nix" "status" "added"}] (get compare "files")))))
       (testing "a tree, recursive for any value of recursive, as GitHub reads it"
-        (forge/commit! w "o/leaf" {"sub/flake.lock" (lock/write-lock (lock/lock-file {}))} "Add a sub-flake")
+        (forge/commit! w "o/mid" {"sub/flake.lock" (slurp "test/resources/harness/one-github-input-flake-lock.json")}
+                       "Add a sub-flake")
+        (testing "whose hand-made lock of a github input reads in GitHub's shape"
+          (let [file (gh-json w "api" "repos/o/mid/contents/sub/flake.lock?ref=master")
+                text (String. (.decode (Base64/getMimeDecoder) ^String (get file "content")) "UTF-8")]
+            (is (= {"owner" "o" "repo" "b" "type" "github"}
+                   (get-in (lock/read-lock text) ["nodes" "b" "original"])))))
         (doseq [query ["?recursive=1" "?recursive=0" "?recursive=false"]]
           (is (= ["flake.lock" "sub/flake.lock"]
                  (sort (filter #(str/ends-with? % "flake.lock")
-                               (map #(get % "path") (get (gh-json w "api" (str "repos/o/leaf/git/trees/master" query)) "tree")))))
+                               (map #(get % "path") (get (gh-json w "api" (str "repos/o/mid/git/trees/master" query)) "tree")))))
               query))
         (is (= ["flake.lock"]
                (filter #(str/ends-with? % "flake.lock")
-                       (map #(get % "path") (get (gh-json w "api" "repos/o/leaf/git/trees/master") "tree"))))))
+                       (map #(get % "path") (get (gh-json w "api" "repos/o/mid/git/trees/master") "tree"))))))
       (testing "a branch and its ref"
         (is (= (forge/tip w "o/leaf") (get-in (gh-json w "api" "repos/o/leaf/branches/master") ["commit" "sha"])))
         (is (= (forge/tip w "o/leaf") (get-in (gh-json w "api" "repos/o/leaf/git/ref/heads/master") ["object" "sha"]))))

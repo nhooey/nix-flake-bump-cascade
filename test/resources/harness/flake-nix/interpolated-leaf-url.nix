@@ -1,4 +1,4 @@
 {
-  inputs.leaf.url = "github:o/${"leaf"}";
+  inputs.leaf.url = "git+ssh://git@github.com/o/${"leaf"}";
   outputs = _: { };
 }

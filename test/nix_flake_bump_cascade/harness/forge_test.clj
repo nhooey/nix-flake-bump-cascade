@@ -4,7 +4,9 @@
    [babashka.process :as p]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
+   [nix-flake-bump-cascade.flake-ref :as flake-ref]
    [nix-flake-bump-cascade.harness.cases :as cases]
+   [nix-flake-bump-cascade.harness.flake-nix :as flake-nix]
    [nix-flake-bump-cascade.harness.forge :as forge]
    [nix-flake-bump-cascade.harness.git :as git]
    [nix-flake-bump-cascade.harness.lock :as lock]))
@@ -29,16 +31,42 @@
                         (forge/check-table {"o/a" {:flakes {"" {:inputs {"m" "o/missing"}}}}})))
   (testing "but for external inputs and follows"
     (is (some? (forge/check-table {"o/a" {:flakes {"" {:inputs {"m" {:repository "x/y" :external true}
-                                                                "f" {:follows "m"}}}}}})))))
+                                                                "f" {:follows "m"}}}}}}))))
+  (testing "nor an external repository's owner, which the world redirects elsewhere"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"external o/x's owner"
+                          (forge/check-table {"o/a" {:flakes {"" {:inputs {"x" {:repository "o/x" :external true}}}}}})))))
 
-(deftest the-environment-drops-git-and-gh-variables
+(deftest the-environment-drops-git-gh-nix-and-proxy-variables
   (let [w {:root "/w"}
         environment (forge/process-env w {"GIT_DIR" "/elsewhere" "GIT_SSH_COMMAND" "ssh" "GH_TOKEN" "t"
-                                           "GH_REPO" "a/b" "GITHUB_TOKEN" "t" "LANG" "C"})]
+                                           "GH_REPO" "a/b" "GITHUB_TOKEN" "t" "LANG" "C"
+                                           "NIX_CONFIG" "substituters = https://cache.nixos.org"
+                                           "NIX_REMOTE" "daemon" "NIX_PATH" "nixpkgs=x"
+                                           "HTTPS_PROXY" "http://proxy.example.org" "no_proxy" "*"})]
     (is (= "C" (get environment "LANG")))
     (is (= "file" (get environment "GIT_ALLOW_PROTOCOL")))
     (is (= "/w" (get environment "STUB_ROOT")))
-    (is (empty? (filter #(contains? environment %) ["GIT_DIR" "GIT_SSH_COMMAND" "GH_TOKEN" "GH_REPO" "GITHUB_TOKEN"])))))
+    (is (empty? (filter #(contains? environment %) ["GIT_DIR" "GH_TOKEN" "GH_REPO" "GITHUB_TOKEN"
+                                                    "NIX_CONFIG" "NIX_PATH" "no_proxy"])))
+    (testing "and sets its own, so neither git nor Nix reaches the network"
+      (is (= "false" (get environment "GIT_SSH_COMMAND")))
+      (is (= "" (get environment "NIX_REMOTE")))
+      (is (= "http://127.0.0.1:9" (get environment "HTTPS_PROXY") (get environment "https_proxy")))
+      (is (str/starts-with? (get environment "NIX_STORE_DIR") (:dir (forge/nix-home)))))))
+
+(deftest a-world-s-nix-reaches-no-network
+  (forge/with-world [w cases/nothing-behind]
+    (let [dir (forge/checkout w "o/mid")]
+      (doseq [fixture ["unredirected-ssh.nix" "unredirected-https.nix" "unredirected-github.nix"]]
+        (testing fixture
+          (fs/copy (str "test/resources/harness/flake-nix/" fixture) (fs/path dir "flake.nix") {:replace-existing true})
+          (let [{:keys [exit err]} (forge/run w {:dir dir} "nix" "flake" "lock")]
+            (is (= 1 exit))
+            (is (str/includes? err "error:") err))
+          (is (= ["leaf"] (keys (lock/root-inputs (lock/read-lock (slurp (str (fs/path dir "flake.lock"))))))))))
+      (testing "while a redirected one locks"
+        (spit (str (fs/path dir "flake.nix")) (flake-nix/write "o/mid" {"leaf" "o/leaf"}))
+        (is (zero? (:exit (forge/run w {:dir dir} "nix" "flake" "lock"))))))))
 
 (deftest each-world-is-a-copy-of-its-case
   (let [first-tip (forge/with-world [w cases/nothing-behind]
@@ -104,9 +132,31 @@
       (let [top (forge/lock-at w "o/top" "")]
         (is (= {"leaf" "leaf"} (get-in top ["nodes" "mid" "inputs"])))
         (is (= (forge/locked-rev w "o/mid" "" "leaf") (get-in top ["nodes" "leaf" "locked" "rev"])))))
-    (testing "a flake.nix names each input"
+    (testing "a flake.nix names each input by its git+ssh URL"
       (is (str/includes? (slurp (str (fs/path (forge/checkout w "o/top") "flake.nix")))
-                         "\"mid\".url = \"github:o/mid\";")))))
+                         "\"mid\".url = \"git+ssh://git@github.com/o/mid\";")))
+    (testing "and real Nix locks it under that URL, with the facts of the bare repository's commit"
+      (let [locked (get-in (forge/lock-at w "o/top" "") ["nodes" "mid" "locked"])
+            rev (get locked "rev")]
+        (is (= {"type" "git" "url" "ssh://git@github.com/o/mid" "ref" "refs/heads/master"}
+               (select-keys locked ["type" "url" "ref"])))
+        (is (= (parse-long (forge/bare-git! w "o/mid" "rev-list" "--count" rev)) (get locked "revCount")))
+        (is (= 1700000000 (get locked "lastModified")))
+        (is (str/starts-with? (get locked "narHash") "sha256-"))))))
+
+(deftest a-world-s-revisions-are-the-same-in-each-build
+  (let [tips (fn [] (let [w (forge/world! cases/nothing-behind)]
+                      (try (mapv #(forge/tip w %) ["o/leaf" "o/mid"])
+                           (finally (fs/delete-tree (:root w))))))]
+    (is (= (tips) (tips)))))
+
+(deftest a-hand-made-github-lock-reads-as-nix-writes-it
+  (forge/with-world [w cases/nothing-behind]
+    (forge/commit! w "o/mid" {"flake.lock" (slurp "test/resources/harness/one-github-input-flake-lock.json")}
+                   "Lock a github input by hand")
+    (is (= "abc" (forge/locked-rev w "o/mid" "" "b")))
+    (is (= {:type "github" :repository "o/b" :ref nil :dir "."}
+           (flake-ref/repository (get-in (forge/lock-at w "o/mid" "") ["nodes" "b" "original"]))))))
 
 (deftest a-world-runs-commands-with-its-stubs-first
   (forge/with-world [w cases/nothing-behind]
@@ -126,7 +176,7 @@
       (is (= before (forge/bare-git! w "o/leaf" "rev-parse" "master~1")))
       (is (= "D\tREADME.md\nA\tlib.nix"
              (forge/bare-git! w "o/leaf" "diff" "--name-status" "master~1" "master"))))
-    (let [sha (forge/push-branch! w "o/mid" "update" {"flake.lock" (lock/write-lock (lock/lock-file {}))} "Update")]
+    (let [sha (forge/push-branch! w "o/mid" "update" {"flake.lock" (lock/write-lock lock/empty-lock)} "Update")]
       (is (= sha (forge/tip w "o/mid" "update")))
       (is (= "master" (forge/git! w "o/mid" "branch" "--show-current"))))))
 
@@ -204,12 +254,14 @@
         (is (= #{"root" "base" "mid"} (set (keys (get top "nodes")))))
         (is (str/includes? (slurp (str (fs/path (forge/checkout w "o/top") "flake.nix")))
                            "\"mid\".inputs.\"base\".follows = \"base\";")))))
-  (testing "an external input is locked at its fixed revision"
+  (testing "an external input is locked at its own repository's one commit, outside the forge"
     (forge/with-world [w cases/external-input]
       (let [node (get-in (forge/lock-at w "o/app" "") ["nodes" "nixpkgs"])]
-        (is (= (:rev (lock/external-facts {:repository "NixOS/nixpkgs" :ref "nixos-unstable"}))
+        (is (= (git/git {:git-dir (forge/external-bare w "NixOS/nixpkgs") :env (forge/process-env w)}
+                        "rev-parse" "nixos-unstable")
                (get-in node ["locked" "rev"])))
-        (is (= "nixos-unstable" (get-in node ["original" "ref"])))
+        (is (= {"type" "git" "url" "ssh://git@github.com/NixOS/nixpkgs" "ref" "nixos-unstable"}
+               (get node "original")))
         (is (not (fs/exists? (forge/bare w "NixOS/nixpkgs")))))))
   (testing "a sub-flake input names its directory"
     (forge/with-world [w cases/sub-flake]
@@ -218,9 +270,9 @@
     (forge/with-world [w cases/transitive-out-of-scope-parent]
       (let [top (forge/lock-at w "o/top" "")]
         (is (= ["middle"] (keys (lock/root-inputs top))))
-        (is (= "leaf" (get-in top ["nodes" "leaf" "original" "repo"]))))))
+        (is (= "ssh://git@github.com/o/leaf" (get-in top ["nodes" "leaf" "original" "url"]))))))
   (testing "the commits after an ignored path's consumer's pin touch only that path"
     (forge/with-world [w cases/ignored-path-commit]
-      (is (= ["dev/flake.lock" "dev/flake.nix" "dev/notes.md"]
+      (is (= ["dev/flake.nix" "dev/notes.md"]
              (str/split-lines (forge/bare-git! w "o/lib" "diff" "--name-only"
                                                (forge/locked-rev w "o/app" "" "lib") "master")))))))
