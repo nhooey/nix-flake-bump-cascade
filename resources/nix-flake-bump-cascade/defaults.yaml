@@ -1,0 +1,136 @@
+# The plan file's defaults, shipped with nix-flake-bump-cascade.
+#
+# A plan file is YAML that names only what it changes, merged over this file:
+# a mapping merges key by key, and a list or a scalar replaces the default
+# whole. null gives no value to a key whose comment says it takes null, and
+# is an error on any other key.
+# A key this file doesn't list, where it lists keys, is a usage error, and so
+# is a repeated key, an anchor, an alias, a tag or a second document.
+# YAML reads an unquoted yes, no, on or off as a boolean, so quote such a
+# string.
+# Repository names, "owner/name", compare without case everywhere.
+# `nix-flake-bump-cascade plan --show-defaults` prints this file, and
+# `nix-flake-bump-cascade plan --plan <file> --show-config` the merged plan,
+# each value with the file it came from.
+
+# The run's name, which names its state folder,
+# ${XDG_STATE_HOME:-~/.local/state}/nix-flake-bump-cascade/<name>/.
+# Letters, digits, ".", "_" and "-", not starting with ".". Every plan sets it.
+name: null
+
+# The manifest: each repository by "owner/name", with its checkout, a path
+# absolute, relative to the plan file's folder or starting with "~/", and its
+# default branch. No two repositories share a checkout. For example:
+#   octo/widgets:
+#     checkout: ../widgets
+#     default-branch: main
+# The manifest's repositories are the run's scope.
+# A plan gives this or "repositories-from", not both.
+repositories: {}
+
+# The manifest as a YAML file of its own, in the shape of "repositories", its
+# path relative to the plan file's folder or starting with "~/", and each
+# checkout relative to the manifest file's folder.
+# null: the manifest is "repositories".
+repositories-from: null
+
+# The flake directories of each repository: "discover", every flake.lock in
+# the tree at the repository's tip less those "skip-flakes" names, or a list
+# of directories relative to the repository's top, "." for the top.
+flakes:
+  # For each repository "repositories" doesn't name.
+  default: discover
+  # Per repository, by "owner/name": "discover" or a list of directories.
+  repositories: {}
+
+# The directories "discover" leaves out, relative to the repository's top.
+skip-flakes:
+  # For each repository "repositories" doesn't name: a list of directories.
+  default: []
+  # Per repository, by "owner/name": a list of directories, replacing
+  # "default" whole.
+  repositories: {}
+
+# Which direct inputs of a lock are edges, as data. An input is one when the
+# repository it names, after "rewrite-inputs", is in the manifest, its type is
+# in "types", its owner is in "owners", the repository is in "include", and it
+# isn't in "exclude".
+inputs:
+  # The owners an input may name. null: any owner.
+  owners: null
+  # The input types read, one or more: "github", and "git" for a GitHub URL
+  # such as ssh://git@github.com/octo/widgets.
+  types: [github, git]
+  # The manifest's repositories, by "owner/name", an input may name.
+  # null: any.
+  include: null
+  # The manifest's repositories, by "owner/name", no input names as an edge.
+  exclude: []
+
+# Paths relative to a repository's top, a directory or a file, that a commit
+# may change without moving its repository's target, such as a dev shell's
+# sub-flake, "skills-devshell". A flake under one of them is no other flake's
+# input.
+ignore-paths: []
+
+# An input that names its own flake's repository. "ignore", the only value:
+# it makes no step and counts as current.
+self-inputs: ignore
+
+# The edges to cut in a cycle the ignored paths leave, each the consumer
+# flake, by repository and directory, and the manifest's repository its input
+# names. A cut edge's target stays the snapshot's tip. For example:
+#   - flake: octo/widgets
+#     dir: skills-devshell
+#     input: octo/gears
+cut: []
+
+# Repositories renamed, from the old "owner/name", which the manifest doesn't
+# list, to the new "repository", which it does, with the inputs renamed in
+# each flake.nix, from the old input name to the new. A flake whose lock names
+# an old repository gets a step even when nothing is behind, and the step
+# points the input at the new repository under its new name. For example:
+#   octo/old-gears:
+#     repository: octo/gears
+#     input-names:
+#       old-gears: gears
+rewrite-inputs: {}
+
+# The command run with `bash -c` in each flake directory of a step, after the
+# update.
+check:
+  # For each repository "repositories" doesn't name.
+  default: nix flake check
+  # Per repository, by "owner/name": a command.
+  repositories: {}
+
+# The templates of a step's pull request. A field is a name in braces, and
+# "{{" and "}}" stand for a literal "{" and "}".
+pull-request:
+  # The branch, unique among the repository's steps and a valid branch name
+  # once rendered, over {name}, the run's name, {step}, the step's number in
+  # its repository, {dirs}, its flake directories, "root" for the top and "-"
+  # for "/", and {inputs}, its input names; each list is joined by "-".
+  branch: bump-flake-inputs-{name}-{dirs}
+  # The commit's subject and the pull request's title, over {inputs}: the
+  # step's input names joined by ", ".
+  subject: Bump {inputs}
+  # A line of the commit's body for each input, over {input}, its name, {old}
+  # and {new}, its locked revisions before and after, and {compare}, the URL
+  # comparing them.
+  body: "- {input}: {old} → {new}, {compare}"
+
+# The bounds of one run.
+limits:
+  # The `nix flake update` commands alive at once in one run.
+  updates: 4
+
+# The merge command `run --merge` hands the opened pull requests to.
+merge:
+  # The command as a list of arguments, over {list}, the merge list's path,
+  # and {report}, the path of the report the command writes.
+  # null: `run --merge` is a usage error.
+  command: null
+  # The command's working directory, relative to the plan file's folder or
+  # starting with "~/".
+  cwd: .

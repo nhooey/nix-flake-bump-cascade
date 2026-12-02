@@ -35,14 +35,21 @@
             ];
           };
 
-          # `nix flake check` runs the babashka tests, with no network.
+          # `bb test` runs every test namespace under `test/`, with no network,
+          # in a writable copy of the tree.
           checks.tests =
-            pkgs.runCommand "nix-flake-bump-cascade-tests" { nativeBuildInputs = [ pkgs.babashka ]; }
+            pkgs.runCommand "nix-flake-bump-cascade-tests"
+              {
+                nativeBuildInputs = [
+                  pkgs.babashka
+                ];
+              }
               ''
+                export HOME="$TMPDIR"
                 cp -r ${./.} source
                 chmod -R u+w source
                 cd source
-                HOME="$TMPDIR" bb test
+                bb test
                 touch "$out"
               '';
 
