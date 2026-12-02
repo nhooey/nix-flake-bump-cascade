@@ -123,6 +123,74 @@
       (is (= [["start" nil] ["end" true] ["start" nil] ["end" false]]
              (map (juxt #(get % "event") #(get % "passed")) (forge/check-events w)))))))
 
+(defn- add-sub-flake!
+  "Gives `repository`'s checkout a directory `sub` holding a copy of its
+  `flake.nix`, so a reference to `sub` names a directory with a flake."
+  [w repository]
+  (let [dir (forge/checkout w repository)]
+    (fs/create-dirs (fs/path dir "sub"))
+    (fs/copy (fs/path dir "flake.nix") (fs/path dir "sub" "flake.nix"))))
+
+(deftest flake-check-takes-only-a-directory-path
+  (forge/with-world [w cases/nothing-behind]
+    (add-sub-flake! w "o/mid")
+    (doseq [ref ["github:o/mid" ".#checks" "?dir=x" "./absent"]]
+      (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "check" ref)]
+        (is (= 1 exit) ref)
+        (is (str/starts-with? err "error: ") err)))
+    (testing "a bare word is an indirect flake id, as Nix reads it, even where a directory has its name"
+      (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "check" "sub")]
+        (is (= 1 exit))
+        (is (= "error: cannot find flake 'flake:sub' in the flake registries\n" err))))
+    (is (= 1 (:exit (nix-in w "o/mid" "flake" "check" "." "./sub"))))
+    (is (empty? (forge/check-events w)))
+    (doseq [ref ["." "./sub" "path:sub" "path:." (forge/checkout w "o/mid")]]
+      (is (zero? (:exit (nix-in w "o/mid" "flake" "check" ref))) ref))))
+
+(deftest flake-update-takes-only-a-directory-path
+  (forge/with-world [w cases/nothing-behind]
+    (add-sub-flake! w "o/mid")
+    (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "update" "--flake" "sub")]
+      (is (= 1 exit))
+      (is (= "error: cannot find flake 'flake:sub' in the flake registries\n" err)))
+    (is (not (fs/exists? (fs/path (forge/checkout w "o/mid") "sub" "flake.lock"))))
+    (is (zero? (:exit (nix-in w "o/mid" "flake" "update" "--flake" "./sub"))))
+    (is (fs/exists? (fs/path (forge/checkout w "o/mid") "sub" "flake.lock")))))
+
+(deftest flake-update-locks-an-input-that-isn-t-a-flake-alone
+  (forge/with-world [w cases/one-leaf-behind]
+    (write-flake-nix! w "o/mid" {"leaf" {:repository "o/leaf" :flake false}})
+    (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "update")
+          node (get-in (local-lock w "o/mid") ["nodes" "leaf"])]
+      (is (zero? exit) err)
+      (is (false? (get node "flake")))
+      (is (= (forge/tip w "o/leaf") (get-in node ["locked" "rev"])))
+      (is (not (contains? node "inputs"))))))
+
+(deftest flake-update-follows-a-ref-given-in-full-and-keeps-it-as-written
+  (forge/with-world [w cases/one-leaf-behind]
+    (write-flake-nix! w "o/mid" {"leaf" {:repository "o/leaf" :type "git" :ref "refs/heads/master"}})
+    (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "update")
+          locked (get-in (local-lock w "o/mid") ["nodes" "leaf" "locked"])]
+      (is (zero? exit) err)
+      (is (= (forge/tip w "o/leaf") (get locked "rev")))
+      (is (= "refs/heads/master" (get locked "ref"))))
+    (testing "and one that names no commit is an error"
+      (write-flake-nix! w "o/mid" {"leaf" {:repository "o/leaf" :type "git" :ref "refs/heads/absent"}})
+      (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "update")]
+        (is (= 1 exit))
+        (is (str/starts-with? err "error: ") err)))))
+
+(deftest flake-update-refuses-a-flake-nix-nix-refuses
+  (forge/with-world [w cases/one-leaf-behind]
+    (let [dir (forge/checkout w "o/mid")
+          before (slurp (str (fs/path dir "flake.lock")))]
+      (spit (str (fs/path dir "flake.nix")) (slurp "test/resources/harness/flake-nix/interpolated-leaf-url.nix"))
+      (let [{:keys [exit err]} (nix-in w "o/mid" "flake" "update")]
+        (is (= 1 exit))
+        (is (str/includes? err "expected a string but got a thunk at inputs.leaf.url") err))
+      (is (= before (slurp (str (fs/path dir "flake.lock"))))))))
+
 (deftest flake-check-records-how-many-run-at-once
   (forge/with-world [w cases/four-leaves]
     (forge/hold! w "nix-flake-check")

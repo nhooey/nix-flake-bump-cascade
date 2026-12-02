@@ -5,15 +5,26 @@
    [babashka.process :as p]
    [clojure.string :as str]))
 
+(def ^:dynamic *env*
+  "The whole environment git runs with when a call gives none, or nil
+  for this process's own: the harness binds it to its world's, so the
+  variables of the process running the tests, such as `GIT_DIR`, never
+  reach git; a stub runs in the world's environment already."
+  nil)
+
 (defn run
   "Runs git with `args` and returns `{:exit :out :err}`. `opts` takes
   `:dir`, the directory it runs in, `:git-dir`, a bare repository,
-  `:env`, variables added to the environment, `:in`, its standard input,
-  and `:out :bytes` for standard output as bytes."
-  [{:keys [dir git-dir env in out]} & args]
+  `:env`, the whole environment, by default `*env*`, `:extra-env`,
+  variables added to it, `:in`, its standard input, and `:out :bytes`
+  for standard output as bytes."
+  [{:keys [dir git-dir env extra-env in out]} & args]
   (let [argv (concat ["git"] (when git-dir ["--git-dir" (str git-dir)]) (map str args))
+        env (or env *env*)
         result @(apply p/process
-                       (cond-> {:out (or out :string) :err :string :extra-env (or env {})}
+                       (cond-> {:out (or out :string) :err :string}
+                         env (assoc :env (merge env extra-env))
+                         (and (nil? env) extra-env) (assoc :extra-env extra-env)
                          dir (assoc :dir (str dir))
                          in (assoc :in in))
                        argv)]
@@ -54,9 +65,9 @@
   {\A "added" \M "modified" \D "removed" \R "renamed" \C "copied" \T "changed"})
 
 (defn parse-name-status
-  "The files of `git diff --name-status -z` output `s`, each
-  `{\"filename\" \"status\"}` as GitHub names them, a rename or copy with
-  its `previous_filename` too."
+  "The files of `git diff --name-status -z` output `s`, each a map with
+  GitHub's keys `filename` and `status`, a rename or copy with its
+  `previous_filename` too."
   [s]
   (loop [tokens (remove str/blank? (str/split s #"\u0000"))
          files []]
@@ -71,8 +82,8 @@
             (recur rest (conj files {"filename" path "status" status}))))))))
 
 (defn parse-ls-tree
-  "The entries of `git ls-tree -z --long` output `s`, each
-  `{\"path\" \"mode\" \"type\" \"sha\"}`, a blob with its `size` too."
+  "The entries of `git ls-tree -z --long` output `s`, each a map with
+  the keys `path`, `mode`, `type` and `sha`, a blob with its `size` too."
   [s]
   (->> (str/split s #"\u0000")
        (remove str/blank?)

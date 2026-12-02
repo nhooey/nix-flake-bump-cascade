@@ -6,6 +6,7 @@
    [clojure.test :refer [deftest is testing]]
    [nix-flake-bump-cascade.harness.cases :as cases]
    [nix-flake-bump-cascade.harness.forge :as forge]
+   [nix-flake-bump-cascade.harness.git :as git]
    [nix-flake-bump-cascade.harness.lock :as lock]))
 
 (defn- order [table]
@@ -46,7 +47,44 @@
                       before))]
     (forge/with-world [w cases/nothing-behind]
       (is (= first-tip (forge/tip w "o/leaf")))
-      (is (= (forge/bare w "o/leaf") (forge/git! w "o/leaf" "remote" "get-url" "origin"))))))
+      (is (= (forge/bare w "o/leaf") (forge/git! w "o/leaf" "remote" "get-url" "origin")))
+      (testing "with each checkout's index refreshed, so nothing reads as changed"
+        (doseq [repository ["o/leaf" "o/mid"]]
+          (is (zero? (:exit (forge/run w {:dir (forge/checkout w repository)} "git" "diff-files" "--quiet")))
+              repository))))))
+
+(defn- decoy-state
+  "What a run could change in the repository `dir`: its refs, its
+  configuration and its index."
+  [dir env]
+  (let [git-dir (fs/path dir ".git")]
+    {:refs (git/git {:dir dir :env env} "for-each-ref")
+     :config (slurp (str (fs/path git-dir "config")))
+     :index (vec (fs/read-all-bytes (fs/path git-dir "index")))}))
+
+(deftest the-harness-leaves-the-runner-s-repository-alone
+  (let [decoy (str (fs/canonicalize (fs/create-temp-dir {:prefix "cascade-decoy-"})))
+        clean {"PATH" (System/getenv "PATH") "HOME" decoy "GIT_CONFIG_NOSYSTEM" "1"
+               "TMPDIR" (System/getProperty "java.io.tmpdir")
+               "GIT_AUTHOR_NAME" "d" "GIT_AUTHOR_EMAIL" "d@example.org"
+               "GIT_COMMITTER_NAME" "d" "GIT_COMMITTER_EMAIL" "d@example.org"}]
+    (try
+      (git/git {:dir decoy :env clean} "init" "--quiet")
+      (spit (str (fs/path decoy "file")) "decoy\n")
+      (git/git {:dir decoy :env clean} "add" "file")
+      (git/git {:dir decoy :env clean} "commit" "--quiet" "--message" "Decoy")
+      (let [before (decoy-state decoy clean)
+            {:keys [exit out err]} @(p/process {:env (assoc clean
+                                                            "GIT_DIR" (str (fs/path decoy ".git"))
+                                                            "GIT_INDEX_FILE" (str (fs/path decoy ".git" "index"))
+                                                            "GIT_WORK_TREE" decoy)
+                                                :out :string :err :string}
+                                               (str (fs/which "bb")) "-cp" (#'forge/test-root)
+                                               (str (fs/path (#'forge/test-root) "resources" "children" "change-a-world.clj")))]
+        (is (zero? exit) err)
+        (is (= 2 (count (str/split (str/trim out) #" "))) out)
+        (is (= before (decoy-state decoy clean))))
+      (finally (fs/delete-tree decoy)))))
 
 (deftest a-world-holds-bare-repositories-and-checkouts
   (forge/with-world [w cases/three-level-chain]
@@ -88,7 +126,7 @@
       (is (= before (forge/bare-git! w "o/leaf" "rev-parse" "master~1")))
       (is (= "D\tREADME.md\nA\tlib.nix"
              (forge/bare-git! w "o/leaf" "diff" "--name-status" "master~1" "master"))))
-    (let [sha (forge/push-branch! w "o/mid" "update" {"flake.lock" "{}\n"} "Update")]
+    (let [sha (forge/push-branch! w "o/mid" "update" {"flake.lock" (lock/write-lock (lock/lock-file {}))} "Update")]
       (is (= sha (forge/tip w "o/mid" "update")))
       (is (= "master" (forge/git! w "o/mid" "branch" "--show-current"))))))
 
@@ -99,7 +137,20 @@
                           (forge/commit! w "o/leaf" {"x" "1"} "Refused")))
     (forge/accept-pushes! w "o/leaf")
     (let [sha (forge/commit! w "o/leaf" {"y" "1"} "Accepted")]
-      (is (= sha (forge/tip w "o/leaf"))))))
+      (is (= sha (forge/tip w "o/leaf"))))
+    (testing "named without case, under the name the hook reads"
+      (forge/refuse-pushes! w "O/LEAF" "refused by another name")
+      (is (= ["o/leaf"] (map #(str (fs/relativize (forge/path w "stub" "refuse-pushes") %))
+                             (fs/glob (forge/path w "stub" "refuse-pushes") "*/*"))))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"refused by another name"
+                            (forge/commit! w "o/leaf" {"z" "1"} "Refused")))
+      (forge/accept-pushes! w "O/Leaf")
+      (is (some? (forge/commit! w "o/leaf" {"z" "1"} "Accepted"))))))
+
+(deftest the-stubs-run-with-the-hook-s-shell
+  (forge/with-world [w cases/nothing-behind]
+    (doseq [command (keys forge/stubs)]
+      (is (= "#!/bin/sh" (first (str/split-lines (slurp (forge/path w "bin" command))))) command))))
 
 (deftest a-push-can-be-held-and-killed
   (forge/with-world [w cases/nothing-behind]

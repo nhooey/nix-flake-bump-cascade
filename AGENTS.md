@@ -7,7 +7,7 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 ## Layout
 
 - `flake.nix`: the dev shell, the formatter and the checks.
-- `bb.edn`: the classpath, `src/`, `resources/` and `test/`, and the `test` task.
+- `bb.edn`: the classpath, `src/` and `resources/`, and the `test` task, which adds `test/`.
 - `src/nix_flake_bump_cascade/`: the program, namespaces under `nix-flake-bump-cascade.`, pure functions in a core and side effects at the edges.
   - `main.clj`: the command line, `bb -m nix-flake-bump-cascade.main <command>`, each command's options parsed by babashka.cli.
   - `plan.clj`: pure: the plan file's schema, its YAML reading, its merge over the defaults, its validation, and `value`, the one accessor the program reads plan keys through, each key a literal string.
@@ -22,7 +22,8 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 - `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
 - `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `test/nix_flake_bump_cascade/harness/`: the test harness, described under [Tests](#tests).
-- `test/resources/`: the tests' fixture files, read by their path from the repository's top.
+- `test/resources/`: the tests' fixture files, read by their path from the repository's top, such as `flake.lock` and `flake.nix` fixtures, the bare repositories' `pre-receive` hook and the scripts tests run as children, which `nix fmt` leaves as written.
+- `nix/run-tests.sh`: the script `flake.nix`'s `checks.tests` runs `bb test` with in the sandbox.
 - `LICENSE`: the MIT License.
 
 ## Build and test
@@ -41,16 +42,22 @@ The program's tests run it against a world of bare repositories with real git, a
   Each flake is committed after the flakes its inputs name, with the `flake.lock` the `nix` stub writes, pinning each input at that moment's tip.
   An input may follow another, or be `:external`, outside the forge at a fixed revision.
   `run` and `start` run a command in the world's environment: the stubs first on `PATH`, `STUB_ROOT`, a temporary `HOME` and `XDG_STATE_HOME`, a git identity, `GIT_ALLOW_PROTOCOL=file`, and no global git configuration or other `GIT_*` and `GH_*` variables.
+  The harness's own git runs in that environment too, so a test run inside a git hook leaves the hook's repository alone.
   `commit!`, `push-branch!`, `open-pull-request!`, `update-pull-request!` and `refuse-pushes!` change the world; `tip`, `lock-at`, `locked-rev`, `pull-requests`, `calls` and `max-concurrent-checks` read it.
   `hold!` holds a lever, `nix-flake-update`, `nix-flake-check`, `sync`, `merge` or `push`, where each process that reaches it waits; `await-started` waits until enough have, and `release!` lets them go, so a test can kill a run mid-phase or run checks at once.
 - **`harness.lock` and `harness.flake-nix`:** inputs, `flake.lock` files keyed as Nix keys their nodes, and `flake.nix` files, written and read back with a parser.
+  The parser reads strings, indented strings with their escapes and indentation stripped as Nix strips them, `$${` as the text `$${`, not an interpolation, `null`, `true`, `false`, and attribute sets, `rec` ones too.
+  The parser refuses, as Nix does, an input value Nix must evaluate, such as a `${…}` in a URL or a set joined with `//`, and refuses by name what Nix takes and the stub doesn't, such as a transitive input's URL or a follows below an input's own input.
 - **`harness.cases`:** the world of each test case: nothing behind, one leaf behind, a three-level chain, the dev shell cycle through an aggregator with a shared leaf, a self-input, a cycle that needs `cut`, a `git+ssh` input, a sub-flake, a transitive node with an out-of-scope parent, a commit touching only an ignored path, four steps ready at once, an input to rename, an input that follows another, and an external input.
 - **`gh` stub:** answers `api` reads of repositories, commits, contents, compares, trees and branches from the bare repositories, in GitHub's REST shapes, and `pr view`, `pr list` and the pull request endpoints from `stub/pull-requests.json`.
+  An open pull request's `merge_commit_sha` stays the same until its base or head moves, as on GitHub.
 - **`nix` stub:** `flake update` writes the lock for the inputs `flake.nix` declares, each named, new or changed input at its tip in its bare repository; `flake check` records its start, with how many run at once, and its end in `stub/checks.jsonl`.
+  Both take a flake only by its directory path, such as `.`, `./sub`, an absolute path or `path:sub`; a bare `sub` fails as Nix fails on an indirect flake id with no registry entry.
+  A `git` input's `locked.ref` is its URL's `ref` as given, such as `main`, or `refs/heads/<default>` when it gives none, and a `ref` given in full, such as `refs/heads/main`, is followed as given; an input with `flake = false` is locked with no lock of its own.
   The marker file `nix-stub-update-fails` or `nix-stub-check-fails` in a flake's directory fails the update or the check with its text.
 - **`merge-pull-requests` stub:** merges each listed pull request in its bare repository with a merge commit and marks it merged, but those `$STUB_MERGE_LEAVE` names and those that conflict.
 - **`create-or-update-pull-request.sh` stub:** takes the real program's modes, options and exit codes, renders the range's commits, and prints `created`, `synced` or `in sync:` with the pull request's URL, or fails with `$STUB_SYNC_FAIL`.
-- **Every stub** records its arguments and directory in `stub/calls.jsonl`, and fails on a call it doesn't answer, naming it.
+- **Every stub** records its arguments and directory in `stub/calls.jsonl`, matches repository names without case, as GitHub does, and fails on a call it doesn't answer, naming it.
 
 ## Conventions
 

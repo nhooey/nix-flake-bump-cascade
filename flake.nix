@@ -35,26 +35,17 @@
             ];
           };
 
-          # `bb test` runs every test namespace under `test/`, with no network,
-          # in a writable copy of the tree; git and jq serve the test
-          # harness's bare repositories and stubs.
-          checks.tests =
-            pkgs.runCommand "nix-flake-bump-cascade-tests"
-              {
-                nativeBuildInputs = [
-                  pkgs.babashka
-                  pkgs.git
-                  pkgs.jq
-                ];
-              }
-              ''
-                export HOME="$TMPDIR"
-                cp -r ${./.} source
-                chmod -R u+w source
-                cd source
-                bb test
-                touch "$out"
-              '';
+          # `nix/run-tests.sh` runs `bb test`, every test namespace under
+          # `test/`, with no network, in a writable copy of `src`; git and
+          # jq serve the test harness's bare repositories and stubs.
+          checks.tests = pkgs.runCommand "nix-flake-bump-cascade-tests" {
+            src = ./.;
+            nativeBuildInputs = [
+              pkgs.babashka
+              pkgs.git
+              pkgs.jq
+            ];
+          } (builtins.readFile ./nix/run-tests.sh);
 
           # `nix fmt` formats the tree, and `nix flake check` fails on an
           # unformatted file through treefmt-nix's `checks.treefmt`.
@@ -62,9 +53,12 @@
             projectRootFile = "flake.nix";
             programs.nixfmt.enable = true;
             programs.prettier.enable = true;
+            # The tests' fixtures are compared byte for byte, and some
+            # are malformed on purpose.
             settings.global.excludes = [
               ".agents/**"
               ".claude/**"
+              "test/resources/**"
             ];
           };
         };

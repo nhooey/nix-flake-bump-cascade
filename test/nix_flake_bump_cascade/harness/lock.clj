@@ -14,8 +14,9 @@
 ;; An input is either `{:follows "a/b"}`, following the input at that
 ;; path from the root, or `{:repository "owner/name" :type
 ;; "github"|"git"}`, with an optional `:ref`, `:dir`, `:url` (for `git`),
-;; `:external` (a repository outside the forge, at a fixed revision) and
-;; `:inputs`, a map of its own input name to `{:follows "a/b"}`. A table
+;; `:external` (a repository outside the forge, at a fixed revision),
+;; `:flake false` (an input that isn't a flake) and `:inputs`, a map of
+;; its own input name to `{:follows "a/b"}`. A table
 ;; names one as `"owner/name"` or as such a map.
 
 (def ^:private github-ssh "ssh://git@github.com/")
@@ -33,7 +34,8 @@
           (assoc :url (str github-ssh (:repository spec))))))))
 
 (defn follows-path
-  "The follows path `a/b` as the vector Nix writes, `[\"a\" \"b\"]`."
+  "The follows path `a/b` as the vector of input names Nix writes, `a`
+  then `b`."
   [s]
   (vec (remove str/blank? (str/split s #"/"))))
 
@@ -125,12 +127,14 @@
 (defn locked
   "The `locked` attribute set Nix writes for `spec` at a revision with the
   facts `{:rev :last-modified :tree :rev-count :branch}`, `:branch` the
-  branch a `git` input without a ref follows."
+  branch a `git` input without a ref follows. A `git` input's `ref` is
+  the one its URL gives, as written, or else `refs/heads/<branch>`, as
+  Nix's git fetcher writes it."
   [spec {:keys [rev last-modified tree rev-count branch]}]
   (let [{:keys [type repository ref dir url]} (input spec)
         [owner repo] (str/split repository #"/" 2)
         common {"lastModified" last-modified "narHash" (nar-hash tree) "rev" rev}
-        git-ref (some #(when % (if (str/starts-with? % "refs/") % (str "refs/heads/" %))) [ref branch])]
+        git-ref (or ref (when branch (str "refs/heads/" branch)))]
     (cond-> (if (= "git" type)
               (merge common {"type" "git" "url" url "revCount" rev-count})
               (merge common {"type" "github" "owner" owner "repo" repo}))
@@ -163,11 +167,12 @@
 (defn- direct-nodes
   "The nodes the direct input `n` brings: its own, and those of its
   lock, each follows path in that lock prefixed with `n`."
-  [n {:keys [original locked lock overrides]}]
+  [n {:keys [original locked lock overrides flake]}]
   (let [sub-root-key (get lock "root" "root")
         sub-nodes (get lock "nodes")
         sub-edges (fn [node] (into {} (map (fn [[s v]] [s (sub-edge n v)]) (get node "inputs"))))]
-    (into {{:direct n} {:attrs {"locked" locked "original" original}
+    (into {{:direct n} {:attrs (cond-> {"locked" locked "original" original}
+                                 (false? flake) (assoc "flake" false))
                         :edges (merge (sub-edges (get sub-nodes sub-root-key)) overrides)}}
           (for [[k node] sub-nodes
                 :when (not= k sub-root-key)]
@@ -205,9 +210,10 @@
 (defn lock-file
   "The `flake.lock` of a flake whose inputs are `inputs`, a map of input
   name to `{:follows [path]}` or to `{:original :locked :lock
-  :overrides}`, where `:lock` is the input's own `flake.lock` at the
-  locked revision, or nil, and `:overrides` maps an input of the input
-  to the follows path that replaces it. The input's lock is grafted in
+  :overrides :flake}`, where `:lock` is the input's own `flake.lock` at
+  the locked revision, or nil, `:overrides` maps an input of the input
+  to the follows path that replaces it, and `:flake false` marks an
+  input that isn't a flake. The input's lock is grafted in
   as Nix grafts it, its follows paths prefixed with the input's name,
   and the nodes are keyed as Nix keys them."
   [inputs]

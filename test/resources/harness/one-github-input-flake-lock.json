@@ -1,0 +1,26 @@
+{
+  "nodes": {
+    "b": {
+      "locked": {
+        "lastModified": 1700000000,
+        "narHash": "sha256-YotJ2W3N6XpDDdT1l3BYmeCalo95NJHktwTK4zpA3AI=",
+        "owner": "o",
+        "repo": "b",
+        "rev": "abc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "o",
+        "repo": "b",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "b": "b"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -9,12 +9,18 @@
     own lock there grafted in; every other input keeps its locked
     revision; an entry the `flake.nix` no longer declares is dropped;
     `follows` are kept. An input outside the forge is locked at a fixed
-    revision. A named input `flake.nix` doesn't declare is Nix's error.
+    revision. An input with `flake = false` is locked with no lock of its
+    own grafted in. A named input `flake.nix` doesn't declare is Nix's
+    error, and so is a `flake.nix` Nix refuses or that declares what the
+    stub doesn't take: a transitive input's url, or a follows deeper than
+    an input's own input.
     With the marker file `nix-stub-update-fails` in the flake's
     directory, it fails with the marker's text, changing nothing. It
     waits at the hold lever `nix-flake-update` first.
-  - `flake check [<dir>]` records its start, with how many checks run at
-    once then, waits at the hold lever `nix-flake-check`, records its end
+  - `flake check [<dir>]`, of a plain directory path holding a
+    `flake.nix` and no other flake reference, records its start, with
+    how many checks run at once then, waits at the hold lever
+    `nix-flake-check`, records its end
     in `stub/checks.jsonl`, and fails with the text of the marker file
     `nix-stub-check-fails` when the flake's directory holds one.
 
@@ -51,23 +57,56 @@
       (str/starts-with? a "-") nil
       :else (recur more (update opts :positional conj a)))))
 
-(defn- flake-dir
-  "The directory a flake reference such as `.`, `path:sub` or `sub`
-  names, from the working directory."
-  [ref]
-  (str (fs/canonicalize (fs/path (fs/cwd) (str/replace (or ref ".") #"^path:" "")))))
-
 (defn- nix-error [message] (throw (ex-info message {:nix-error true})))
+
+(defn- flake-path
+  "The directory path the flake reference `ref` names, read as Nix reads
+  it: `.`, `..`, a path starting `./`, `../` or `/`, or any path after
+  `path:`, such as `path:sub`. Nix reads a bare word such as `sub` as an
+  indirect flake id, looked up in the flake registries, which the
+  harness's world has none of, so it fails as Nix fails on an id it
+  can't find. Any other reference, such as `github:o/n` or `.#checks`,
+  is the stub's error, since the harness's flakes are all in its
+  checkouts."
+  [ref]
+  (let [ref (or ref ".")
+        not-a-directory #(nix-error (str "error: nix stub: takes a directory, not the flake reference '" ref "'"))]
+    (cond
+      (or (str/includes? ref "#") (str/includes? ref "?")) (not-a-directory)
+      (str/starts-with? ref "path:") (subs ref (count "path:"))
+      (or (#{"." ".."} ref) (re-find #"^(\.\.?)?/" ref)) ref
+      (re-find #"^[A-Za-z][A-Za-z0-9+.-]*:" ref) (not-a-directory)
+      :else (nix-error (str "error: cannot find flake 'flake:" ref "' in the flake registries")))))
+
+(defn- flake-dir
+  "The directory the flake reference `ref` names, from the working
+  directory, as `flake-path` reads it."
+  [ref]
+  (str (fs/canonicalize (fs/path (fs/cwd) (flake-path ref)))))
+
+(defn- plain-flake-dir
+  "The directory the flake reference `ref` names, as `flake-path` reads
+  it, when it holds a `flake.nix`."
+  [ref]
+  (let [dir (fs/path (fs/cwd) (flake-path ref))]
+    (when-not (fs/exists? (fs/path dir "flake.nix"))
+      (nix-error (str "error: path '" (fs/path dir "flake.nix") "' does not exist")))
+    (str (fs/canonicalize dir))))
 
 (defn- forge [{:keys [repository]}] {:git-dir (common/forge-path repository)})
 
 (defn- tip-facts
-  "The facts of the commit the input `spec` follows: its ref's tip, or
-  its default branch's, in its bare repository."
-  [{:keys [ref] :as spec}]
+  "The facts of the commit the input `spec` follows: its ref's tip, a
+  branch name or a full ref such as `refs/heads/main`, or its default
+  branch's, in its bare repository. Throws a `:nix-error` when the ref
+  names no commit."
+  [{:keys [ref repository] :as spec}]
   (let [o (forge spec)
-        branch (or ref (git/default-branch o))]
-    (assoc (git/facts o (git/resolve-commit o (str "refs/heads/" branch))) :branch branch)))
+        branch (or ref (git/default-branch o))
+        full-ref (if (str/starts-with? branch "refs/") branch (str "refs/heads/" branch))
+        rev (or (git/resolve-commit o full-ref)
+                (nix-error (str "error: nix stub: no commit at '" full-ref "' in " repository)))]
+    (assoc (git/facts o rev) :branch branch)))
 
 (defn- lock-at
   "The `flake.lock` of the input `spec`'s flake at `rev`, or nil."
@@ -101,8 +140,10 @@
                                        original (lock/original spec)
                                        key (get direct n)
                                        existing (when (string? key) (get nodes key))
+                                       flake? (not (false? (:flake spec)))
                                        relock? (or (some #{n} named) (nil? existing)
-                                                   (not= original (get existing "original")))
+                                                   (not= original (get existing "original"))
+                                                   (not= flake? (get existing "flake" true)))
                                        in-forge? (common/forge-repository? (:repository spec))
                                        locked (cond
                                                 (not relock?) (get existing "locked")
@@ -111,9 +152,12 @@
                                    [n {:original original
                                        :locked locked
                                        :old (get existing "locked")
-                                       :lock (when in-forge? (lock-at spec (get locked "rev")))
-                                       :overrides (update-vals (or (:inputs spec) {})
-                                                               #(lock/follows-path (:follows %)))}]))))
+                                       :flake flake?
+                                       :lock (when (and in-forge? flake?) (lock-at spec (get locked "rev")))
+                                       :overrides (if flake?
+                                                    (update-vals (or (:inputs spec) {})
+                                                                 #(lock/follows-path (:follows %)))
+                                                    {})}]))))
                         declared)]
       {:lock (lock/lock-file (update-vals entries #(dissoc % :old)))
        :updated (for [[n {:keys [old locked]}] (sort-by key entries)
@@ -155,7 +199,9 @@
        count))
 
 (defn- check-flake [{:keys [inputs]}]
-  (let [dir (flake-dir (first inputs))
+  (when (next inputs)
+    (nix-error (str "error: nix stub: flake check takes one flake, not " (str/join " " inputs))))
+  (let [dir (plain-flake-dir (first inputs))
         pid (.pid (java.lang.ProcessHandle/current))
         running (common/path "stub" "checks-running")
         mine (str (fs/path running (str pid)))

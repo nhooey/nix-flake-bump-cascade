@@ -207,8 +207,13 @@
   [world repository & args]
   (apply git/git (in-bare world repository) args))
 
-(defmacro ^:private in-world [world & body]
-  `(binding [common/*root* (:root ~world)] ~@body))
+(defmacro ^:private in-world
+  "Runs `body`, a stub's code run in this process, with the world's stub
+  root and git environment."
+  [world & body]
+  `(binding [common/*root* (:root ~world)
+             git/*env* (process-env ~world)]
+     ~@body))
 
 ;; Reading the forge.
 
@@ -242,8 +247,8 @@
     []))
 
 (defn calls
-  "The stub calls recorded, each `{\"program\" \"args\" \"cwd\"}`, of
-  `program` alone when given."
+  "The stub calls recorded, each a map with the keys `program`, `args`
+  and `cwd`, of `program` alone when given."
   ([world] (read-jsonl (path world "stub" "calls.jsonl")))
   ([world program] (filterv #(= program (get % "program")) (calls world))))
 
@@ -364,9 +369,9 @@
     (get (last (get state "pulls")) "number")))
 
 (defn update-pull-request!
-  "Merges `fields`, such as `{\"state\" \"CLOSED\"}`, a
-  `statusCheckRollup` or `{\"bodyEditedByHand\" true}`, into
-  `repository`'s pull request `number`."
+  "Merges `fields`, a map of `gh pr view --json` field names to values,
+  such as `state`, `statusCheckRollup` or the stub's own
+  `bodyEditedByHand`, into `repository`'s pull request `number`."
   [world repository number fields]
   (in-world world
     (common/update-state!
@@ -378,9 +383,11 @@
                           %)
                        pulls)))))))
 
-(defn- sh-path [] (str (or (fs/which "sh") "/bin/sh")))
-
-(defn- refusal [world repository] (path world "stub" "refuse-pushes" repository))
+(defn- refusal
+  "The refusal file of `repository`, under the forge's spelling of its
+  name, as the `pre-receive` hook reads it from the repository's folder."
+  [world repository]
+  (path world "stub" "refuse-pushes" (or (in-world world (common/forge-name repository)) repository)))
 
 (defn refuse-pushes!
   "Makes `repository`'s bare repository refuse every push with `message`."
@@ -416,23 +423,15 @@
         classpath (test-root)]
     (doseq [[command ns] stubs]
       (write-executable! (path world "bin" command)
-                         (str "#!" (sh-path) "\n"
+                         (str "#!/bin/sh\n"
                               "exec '" bb "' --classpath '" classpath "' --main " ns " \"$@\"\n")))))
 
 (defn- pre-receive
-  "The `pre-receive` hook of `repository`: it waits while the lever
-  `push` is held, then refuses the push with the refusal's text when
-  there is one, both under `$STUB_ROOT`, so a copied world keeps it."
-  [repository]
-  (str "#!" (sh-path) "\n"
-       "[ -n \"$STUB_ROOT\" ] || exit 0\n"
-       "hold=\"$STUB_ROOT/stub/holds/push\"\n"
-       "if [ -e \"$hold\" ]; then\n"
-       "  echo $$ >>\"$hold.started\"\n"
-       "  while [ -e \"$hold\" ]; do sleep 0.05; done\n"
-       "fi\n"
-       "refusal=\"$STUB_ROOT/stub/refuse-pushes/" repository "\"\n"
-       "if [ -e \"$refusal\" ]; then cat \"$refusal\" >&2; echo >&2; exit 1; fi\n"))
+  "The `pre-receive` hook every bare repository gets: it waits while the
+  lever `push` is held, then refuses a push while `refuse-pushes!` says
+  so."
+  []
+  (fs/path (test-root) "resources" "harness" "pre-receive.sh"))
 
 (defn- start-repository!
   "Makes `repository`'s bare repository, with its hook, and its checkout,
@@ -442,8 +441,11 @@
         files (merge {"README.md" (str "# " repository "\n")} (get-in world [:table repository :files]))]
     (fs/create-dirs (fs/parent (bare world repository)))
     (fs/create-dirs (checkout world repository))
-    (git/git {:env (process-env world)} "init" "--quiet" "--bare" (str "--initial-branch=" branch) (bare world repository))
-    (write-executable! (fs/path (bare world repository) "hooks" "pre-receive") (pre-receive repository))
+    (git/git {:dir (:root world) :env (process-env world)}
+             "init" "--quiet" "--bare" (str "--initial-branch=" branch) (bare world repository))
+    (let [hook (fs/path (bare world repository) "hooks" "pre-receive")]
+      (fs/copy (pre-receive) hook {:replace-existing true})
+      (fs/set-posix-file-permissions hook "rwxr-xr-x"))
     (git! world repository "init" "--quiet" (str "--initial-branch=" branch))
     (git! world repository "remote" "add" "origin" (bare world repository))
     (write-files! world repository files)
@@ -496,14 +498,16 @@
 
 (defn copy-world!
   "A copy of `world` in a new directory, each checkout's origin its own
-  copy of the bare repository."
+  copy of the bare repository, and its index refreshed, so the copy's new
+  file stats don't read as changes."
   [world]
   (let [dir (fs/create-temp-dir {:dir (or (System/getenv "TMPDIR") (System/getProperty "java.io.tmpdir"))
                                  :prefix "cascade-world-"})
         copy (assoc world :root (str (fs/canonicalize dir)))]
     (fs/copy-tree (:root world) (:root copy) {:copy-attributes true :replace-existing true})
     (doseq [repository (keys (:table world))]
-      (git! copy repository "remote" "set-url" "origin" (bare copy repository)))
+      (git! copy repository "remote" "set-url" "origin" (bare copy repository))
+      (git/run (in-checkout copy repository) "update-index" "-q" "--refresh"))
     copy))
 
 (defmacro with-world

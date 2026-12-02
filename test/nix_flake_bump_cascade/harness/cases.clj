@@ -101,8 +101,8 @@
 (def follows
   "A base, a middle naming it, and a top naming the base and the middle,
   the middle's base following the top's, then a change to the base: the
-  top's lock holds one base node, and the middle's edge is the path
-  `[\"base\"]`."
+  top's lock holds one base node, and the middle's edge is a follows
+  path from the root through `base`."
   {:repositories {"o/base" {:flakes {"" {}}}
                   "o/mid" {:flakes {"" {:inputs {"base" "o/base"}}}}
                   "o/top" {:flakes {"" {:inputs {"base" "o/base"

@@ -23,10 +23,12 @@
     (is (= {"type" "github" "owner" "o" "repo" "n" "rev" "abc" "lastModified" 1700000000
             "narHash" (lock/nar-hash "t1")}
            (lock/locked "o/n" facts))))
-  (testing "a git input locks the full name of the branch it follows"
-    (is (= {"type" "git" "url" "ssh://git@github.com/o/n" "ref" "refs/heads/main" "rev" "abc" "revCount" 4
+  (testing "a git input locks the ref its URL gives as written"
+    (is (= {"type" "git" "url" "ssh://git@github.com/o/n" "ref" "main" "rev" "abc" "revCount" 4
             "lastModified" 1700000000 "narHash" (lock/nar-hash "t1")}
            (lock/locked {:repository "o/n" :type "git" :ref "main"} facts)))
+    (is (= "refs/heads/x" (get (lock/locked {:repository "o/n" :type "git" :ref "refs/heads/x"} facts) "ref"))))
+  (testing "and with none, the full name of the default branch"
     (is (= "refs/heads/master" (get (lock/locked {:repository "o/n" :type "git"} facts) "ref")))))
 
 (deftest an-external-input-is-at-a-fixed-revision
@@ -98,9 +100,13 @@
           top (lock/lock-file {"mid" (entry "o/mid" mid-lock)})]
       (is (= {"base" ["mid" "base"]} (get-in top ["nodes" "util" "inputs"]))))))
 
-(deftest locks-are-written-sorted-and-read-back
+(deftest an-input-that-isn-t-a-flake-is-marked-and-grafts-nothing
+  (let [top (lock/lock-file {"a" (assoc (entry "o/a") :flake false)})]
+    (is (false? (get-in top ["nodes" "a" "flake"])))
+    (is (= #{"root" "a"} (set (keys (get top "nodes")))))))
+
+(deftest locks-are-written-as-nix-writes-them-and-read-back
   (let [l (lock/lock-file {"b" (entry "o/b")})
         text (lock/write-lock l)]
     (is (= l (lock/read-lock text)))
-    (is (< (.indexOf text "\"nodes\"") (.indexOf text "\"root\": \"root\"") (.indexOf text "\"version\"")))
-    (is (.endsWith text "}\n"))))
+    (is (= (slurp "test/resources/harness/one-github-input-flake-lock.json") text))))

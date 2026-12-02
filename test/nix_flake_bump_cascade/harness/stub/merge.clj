@@ -75,10 +75,11 @@
         leave (set (remove str/blank? (str/split (or (System/getenv "STUB_MERGE_LEAVE") "") #"\s+")))
         report (for [{:keys [repository number]} refs
                      :let [label (str repository "#" number)
-                           pr (first (filter #(and (= repository (get % "repository")) (= number (get % "number")))
+                           pr (first (filter #(and (common/same-repository? repository (get % "repository"))
+                                                   (= number (get % "number")))
                                              (get (common/read-state) "pulls")))]]
                  (cond
-                   (contains? leave label) (str "left " label)
+                   (some #(common/same-repository? label %) leave) (str "left " label)
                    (nil? pr) (str "missing " label)
                    (not= "OPEN" (get pr "state")) (str "not-open " label)
                    :else
@@ -88,7 +89,8 @@
                         (fn [state]
                           (update state "pulls"
                                   (fn [pulls]
-                                    (mapv #(if (and (= repository (get % "repository")) (= number (get % "number")))
+                                    (mapv #(if (and (common/same-repository? repository (get % "repository"))
+                                                    (= number (get % "number")))
                                              (assoc % "state" "MERGED" "mergedAt" (common/now) "closedAt" (common/now)
                                                     "mergeCommit" {"oid" commit} "headRefOid" head)
                                              %)
