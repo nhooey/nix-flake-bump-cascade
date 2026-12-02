@@ -139,13 +139,23 @@ Each takes `--plan <file>`.
 
 `${XDG_STATE_HOME:-~/.local/state}/nix-flake-bump-cascade/<name>/` holds `journal.jsonl`, `run.lock`, `run.json`, `logs/<step>/<phase>.log`, `merge-list.txt` and `report.md`.
 
-- **The journal** is one JSON object a line, each written whole; a last line cut short is skipped and reported, and a `skipped` event naming its `line` keeps it skipped, and any other unreadable line stops the run.
-- **Events:** `snapshot`, `phase` (a step's `worktree`, `rewrite`, `update`, `check`, `commit`, `push` or `pr`, `started` by a process id, or `done`), `opened`, `merged`, `failed`, `skipped`, `retried` and `adopted`.
-- **A step's state** is a fold over its events since the last `snapshot`, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
-  - `pending` waits to run, and is `ready` once each step it needs is `merged` or `skipped`.
-  - `running` is a phase started by the process holding the run lock; a phase another process started and never finished runs again.
+- **The journal** is one JSON object a line, each written whole under an exclusive OS lock and read under a shared one, so no reader sees a line half written.
+- **A last line cut short** lacks its newline: a writer holding the exclusive lock finds it left by one that died, ends it and writes a `skipped` event naming its `line` before its own; a garbled line that ends in a newline is corruption.
+- **Reading:** any command reads the journal without writing to it; the run holding the run lock reports a cut line and marks it, and stops at any other unreadable line or any event the journal can't hold, naming the line.
+- **Events:** `snapshot` (the derivation it begins: each step's `id`, `repository`, `branch` and `targets`, the inputs and the revisions it brings them to), `phase` (a step's `worktree`, `rewrite`, `update`, `check`, `commit`, `push` or `pr`, `started` by a run's process id and process start time, or `done`), `opened` (with the commit), `merged` (with the merge commit), `failed`, `skipped`, `retried` and `adopted`.
+- **A step's state** is a fold over its events, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
+  - `pending` waits to run, with the phase it runs next, and is `ready` once each step it needs is `merged` or `skipped`.
+  - `running` is a phase started by the run holding the run lock; a phase any other run started and never finished runs again.
+  - `opened` holds through the step's phases; a step whose `pr` phase is done and that never opened runs that phase again.
   - `blocked` is a waiting step that needs one `failed` or `blocked`.
-  - `merged` holds whatever follows; `skipped` and `failed` hold until `retried`, which starts the step again, or, for `failed`, an `adopted` fix commit, which is checked again.
+  - `merged` holds whatever follows; `skipped` and `failed` hold until `retried`, which starts the step again, or, for `failed`, an `adopted` fix commit, which runs the rewrite and update again after an `update` failure, judging "changes nothing" against the step's base, and is checked again after any other.
+- **A new `snapshot`** derives the steps again, and carries each step's history to the step of the new derivation with the same repository and branch, compared without case:
+  - a merge carries only when the inputs and their targets are the same;
+  - a skip and its reason always carry;
+  - an open pull request always carries: with the same targets the step stays `opened`; else it runs again from its worktree on its branch, and its state names the pull request, `reuse-pr`, its amended commit goes to;
+  - every other step starts afresh.
 - **Failure kinds:** `update`, `check`, `push`, `pr`, `merge` and `conflict`.
-- **`run.lock`** and each check slot in `checks/` under the state root hold their holder's process id alone, and are taken over once that process is gone; `run.json` holds the process id, the plan file, the command and the start time.
+- **`run.lock`** is held as an OS lock for its run's life, and the OS frees it when the run's process ends; a run is live while that lock is held, and `run.json` gives its details: the process id, that process's start time, the plan file, the command and the start of the run.
+- **Check slots** are OS locks on the files in `.checks/` under the state root, at most 2 held at once by the runs under that state root, counted and taken under the folder's `guard.lock`; a slot's file names the check command its holder started, and the slot stays held while that command runs.
+  The limit covers one state root, not checks run by hand.
 - **`merge-list.txt`** holds one `owner/repo#N` a line, the opened pull requests whose needs are merged, for the merge command.
