@@ -35,6 +35,17 @@
             ];
           };
 
+          # `nix flake check` runs the babashka tests, with no network.
+          checks.tests =
+            pkgs.runCommand "nix-flake-bump-cascade-tests" { nativeBuildInputs = [ pkgs.babashka ]; }
+              ''
+                cp -r ${./.} source
+                chmod -R u+w source
+                cd source
+                HOME="$TMPDIR" bb test
+                touch "$out"
+              '';
+
           # `nix fmt` formats the tree, and `nix flake check` fails on an
           # unformatted file through treefmt-nix's `checks.treefmt`.
           treefmt = {

@@ -8,12 +8,18 @@ The program, `nix-flake-bump-cascade`, written in babashka, comes in this reposi
 
 - `flake.nix`: the dev shell, the formatter and the checks.
 - `LICENSE`: the MIT License.
+- `bb.edn`: the source path and the `test` task.
+- `src/nix_flake_bump_cascade/journal.clj`: the journal's events, its reader and its writer.
+- `src/nix_flake_bump_cascade/step_states.clj`: the fold from the journal's events to each step's state.
+- `src/nix_flake_bump_cascade/state_folder.clj`: the state folder's files, the run lock and the check slots.
+- `test/`: the tests, one namespace a source namespace, ending `-test`.
 
 ## Build and test
 
 - `nix develop`: the dev shell `nix-flake-bump-cascade-devshell`, with babashka, git, gh, jq, nixfmt and the treefmt wrapper.
 - `nix fmt`: formats the tree with treefmt, nixfmt for Nix and prettier for Markdown and JSON.
-- `nix flake check`: fails on any file `nix fmt` would change.
+- `bb test`: runs every test namespace under `test/`.
+- `nix flake check`: runs `bb test` in the sandbox, with no network, and fails on any file `nix fmt` would change.
 
 ## Design
 
@@ -75,7 +81,13 @@ Each takes `--plan <file>`.
 
 `${XDG_STATE_HOME:-~/.local/state}/nix-flake-bump-cascade/<name>/` holds `journal.jsonl`, `run.lock`, `run.json`, `logs/<step>/<phase>.log`, `merge-list.txt` and `report.md`.
 
-- **The journal** is one JSON object a line; a last line cut short is skipped and reported, and any other unreadable line stops the run.
-- **A step's state** is a fold over its events, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
+- **The journal** is one JSON object a line, each written whole; a last line cut short is skipped and reported, and a `skipped` event naming its `line` keeps it skipped, and any other unreadable line stops the run.
+- **Events:** `snapshot`, `phase` (a step's `worktree`, `rewrite`, `update`, `check`, `commit`, `push` or `pr`, `started` by a process id, or `done`), `opened`, `merged`, `failed`, `skipped`, `retried` and `adopted`.
+- **A step's state** is a fold over its events since the last `snapshot`, never stored: `pending`, `running`, `opened`, `merged`, `failed`, `blocked` or `skipped`.
+  - `pending` waits to run, and is `ready` once each step it needs is `merged` or `skipped`.
+  - `running` is a phase started by the process holding the run lock; a phase another process started and never finished runs again.
+  - `blocked` is a waiting step that needs one `failed` or `blocked`.
+  - `merged` holds whatever follows; `skipped` and `failed` hold until `retried`, which starts the step again, or, for `failed`, an `adopted` fix commit, which is checked again.
 - **Failure kinds:** `update`, `check`, `push`, `pr`, `merge` and `conflict`.
+- **`run.lock`** and each check slot in `checks/` under the state root hold their holder's process id alone, and are taken over once that process is gone; `run.json` holds the process id, the plan file, the command and the start time.
 - **`merge-list.txt`** holds one `owner/repo#N` a line, the opened pull requests whose needs are merged, for the merge command.
