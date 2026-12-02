@@ -36,12 +36,15 @@
           };
 
           # `bb test` runs every test namespace under `test/`, with no network,
-          # in a writable copy of the tree.
+          # in a writable copy of the tree; git and jq serve the test
+          # harness's bare repositories and stubs.
           checks.tests =
             pkgs.runCommand "nix-flake-bump-cascade-tests"
               {
                 nativeBuildInputs = [
                   pkgs.babashka
+                  pkgs.git
+                  pkgs.jq
                 ];
               }
               ''
