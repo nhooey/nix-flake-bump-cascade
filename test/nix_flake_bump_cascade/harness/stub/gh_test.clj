@@ -6,6 +6,7 @@
    [nix-flake-bump-cascade.harness.cases :as cases]
    [nix-flake-bump-cascade.harness.forge :as forge]
    [nix-flake-bump-cascade.harness.lock :as lock]
+   [nix-flake-bump-cascade.harness.stub.common :as common]
    [nix-flake-bump-cascade.harness.stub.gh :as gh])
   (:import
    (java.util Base64)))
@@ -25,6 +26,10 @@
   (testing "what lies under a pull request or a commit is no answer of the stub's"
     (doseq [endpoint ["repos/o/n/pulls/3/merge" "repos/o/n/pulls/3/files" "repos/o/n/pulls/3/commits"
                       "repos/o/n/pulls/x" "repos/o/n/commits/abc/pulls" "repos/o/n/commits/abc/status"]]
+      (is (nil? (first (gh/route endpoint {}))) endpoint)))
+  (testing "nor a list the stub doesn't give"
+    (doseq [endpoint ["repos/o/n/branches" "repos/o/n/branches/" "repos/o/n/git/trees"
+                      "repos/o/n/git/refs/heads" "repos/o/n/git/refs/heads/" "repos/o/n/commits"]]
       (is (nil? (first (gh/route endpoint {}))) endpoint))))
 
 (deftest content-is-wrapped-as-github-sends-it
@@ -58,9 +63,11 @@
               text (String. (.decode (Base64/getMimeDecoder) ^String (get file "content")) "UTF-8")]
           (is (= "base64" (get file "encoding")))
           (is (= pinned (get-in (lock/read-lock text) ["nodes" "leaf" "locked" "rev"])))))
-      (testing "a directory's entries"
-        (is (= #{"README.md" "flake.lock" "flake.nix" "lib.nix"}
-               (set (map #(get % "path") (gh-json w "api" "repos/o/leaf/contents/"))))))
+      (testing "a directory's entries, a flake without inputs having no lock, as Nix writes none"
+        (is (= #{"README.md" "flake.nix" "lib.nix"}
+               (set (map #(get % "path") (gh-json w "api" "repos/o/leaf/contents/")))))
+        (is (= #{"README.md" "flake.lock" "flake.nix"}
+               (set (map #(get % "path") (gh-json w "api" "repos/o/mid/contents/"))))))
       (testing "raw content"
         (is (= "{ }\n" (:out (gh w "api" "repos/o/leaf/contents/lib.nix" "-H" "Accept: application/vnd.github.raw")))))
       (testing "a compare from the pinned revision to the tip"
@@ -70,15 +77,21 @@
           (is (= [tip] (map #(get % "sha") (get compare "commits"))))
           (is (= [{"filename" "lib.nix" "status" "added"}] (get compare "files")))))
       (testing "a tree, recursive for any value of recursive, as GitHub reads it"
-        (forge/commit! w "o/leaf" {"sub/flake.lock" "{}\n"} "Add a sub-flake")
+        (forge/commit! w "o/mid" {"sub/flake.lock" (slurp "test/resources/harness/one-github-input-flake-lock.json")}
+                       "Add a sub-flake")
+        (testing "whose hand-made lock of a github input reads in GitHub's shape"
+          (let [file (gh-json w "api" "repos/o/mid/contents/sub/flake.lock?ref=master")
+                text (String. (.decode (Base64/getMimeDecoder) ^String (get file "content")) "UTF-8")]
+            (is (= {"owner" "o" "repo" "b" "type" "github"}
+                   (get-in (lock/read-lock text) ["nodes" "b" "original"])))))
         (doseq [query ["?recursive=1" "?recursive=0" "?recursive=false"]]
           (is (= ["flake.lock" "sub/flake.lock"]
                  (sort (filter #(str/ends-with? % "flake.lock")
-                               (map #(get % "path") (get (gh-json w "api" (str "repos/o/leaf/git/trees/master" query)) "tree")))))
+                               (map #(get % "path") (get (gh-json w "api" (str "repos/o/mid/git/trees/master" query)) "tree")))))
               query))
         (is (= ["flake.lock"]
                (filter #(str/ends-with? % "flake.lock")
-                       (map #(get % "path") (get (gh-json w "api" "repos/o/leaf/git/trees/master") "tree"))))))
+                       (map #(get % "path") (get (gh-json w "api" "repos/o/mid/git/trees/master") "tree"))))))
       (testing "a branch and its ref"
         (is (= (forge/tip w "o/leaf") (get-in (gh-json w "api" "repos/o/leaf/branches/master") ["commit" "sha"])))
         (is (= (forge/tip w "o/leaf") (get-in (gh-json w "api" "repos/o/leaf/git/ref/heads/master") ["object" "sha"]))))
@@ -176,3 +189,30 @@
                (select-keys (gh-json w "api" "repos/o/leaf/pulls/2") ["state" "merged"]))))
       (testing "an unknown field is refused"
         (is (= 1 (:exit (gh w "pr" "view" "1" "--repo" "o/leaf" "--json" "nope"))))))))
+
+(deftest a-list-the-stub-doesn-t-give-is-an-unexpected-call
+  (forge/with-world [w cases/nothing-behind]
+    (let [{:keys [exit err]} (gh w "api" "repos/o/leaf/branches")]
+      (is (= 1 exit))
+      (is (str/includes? err "unexpected call: gh api repos/o/leaf/branches")))))
+
+(deftest repository-names-match-without-case
+  (forge/with-world [w cases/nothing-behind]
+    (forge/push-branch! w "o/leaf" "change" {"lib.nix" "a\n"} "Change lib")
+    (forge/open-pull-request! w "o/leaf" "change")
+    (is (= "o/leaf" (binding [common/*root* (:root w)] (common/forge-name "O/LEAF"))))
+    (is (nil? (binding [common/*root* (:root w)] (common/forge-name "o/leaves"))))
+    (is (= "o/leaf" (get (gh-json w "api" "repos/O/Leaf") "full_name")))
+    (is (= 1 (get (gh-json w "pr" "view" "1" "--repo" "O/LEAF" "--json" "number") "number")))
+    (is (= [1] (map #(get % "number") (gh-json w "api" "repos/O/Leaf/pulls?head=O:change"))))))
+
+(deftest a-test-merge-commit-stays-until-its-base-or-head-moves
+  (forge/with-world [w cases/nothing-behind]
+    (forge/push-branch! w "o/leaf" "change" {"lib.nix" "a\n"} "Change lib")
+    (forge/open-pull-request! w "o/leaf" "change")
+    (let [sha #(get (gh-json w "api" "repos/o/leaf/pulls/1") "merge_commit_sha")
+          first-sha (sha)]
+      (Thread/sleep 1100)
+      (is (= first-sha (sha)))
+      (forge/commit! w "o/leaf" {"other.nix" "b\n"} "Move the base")
+      (is (not= first-sha (sha))))))

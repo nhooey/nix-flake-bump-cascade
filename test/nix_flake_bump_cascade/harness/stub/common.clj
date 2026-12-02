@@ -7,9 +7,11 @@
   `$STUB_ROOT`. It holds:
 
   - `forge/<owner>/<name>.git`: one bare repository a repository;
-  - `stub/pull-requests.json`: `{\"pulls\": [...]}`, each pull request
-    with its `repository` and the fields `gh pr view --json` names;
-  - `stub/calls.jsonl`: one line a stub call, `{program, args, cwd}`;
+  - `stub/pull-requests.json`: an object whose `pulls` holds each pull
+    request with its `repository` and the fields `gh pr view --json`
+    names;
+  - `stub/calls.jsonl`: one line a stub call, with its `program`, `args`
+    and `cwd`;
   - `stub/checks.jsonl` and `stub/checks-running/`: the nix stub's
     `flake check` runs;
   - `stub/holds/<lever>`: a hold; `stub/holds/<lever>.started` gets a
@@ -32,14 +34,38 @@
 
 (defn path [& parts] (str (apply fs/path (root) parts)))
 
-(defn forge-path
-  "The bare repository of `repository`, `owner/name`."
+(defn same-repository?
+  "Whether `a` and `b` name one repository, as GitHub compares names:
+  without case."
+  [a b]
+  (and (string? a) (string? b) (= (str/lower-case a) (str/lower-case b))))
+
+(defn forge-name
+  "The `owner/name` of the forge's bare repository `repository` names,
+  spelled as the forge spells it, matched without case whatever the file
+  system, or nil."
   [repository]
-  (path "forge" (str repository ".git")))
+  (when (string? repository)
+    (let [[owner name] (str/split repository #"/" 2)
+          entry (fn [dir wanted]
+                  (when (fs/directory? dir)
+                    (first (filter #(and (fs/directory? %)
+                                         (= (str/lower-case wanted) (str/lower-case (str (fs/file-name %)))))
+                                   (fs/list-dir dir)))))]
+      (when (and owner name)
+        (when-let [o (entry (path "forge") owner)]
+          (when-let [n (entry o (str name ".git"))]
+            (str (fs/file-name o) "/" (str/replace (str (fs/file-name n)) #"\.git$" ""))))))))
+
+(defn forge-path
+  "The bare repository of `repository`, `owner/name`, matched without
+  case."
+  [repository]
+  (path "forge" (str (or (forge-name repository) repository) ".git")))
 
 (defn forge-repository?
   [repository]
-  (and (string? repository) (fs/directory? (forge-path repository))))
+  (some? (forge-name repository)))
 
 (defn repository-of-dir
   "The `owner/name` whose bare repository the origin of the checkout at

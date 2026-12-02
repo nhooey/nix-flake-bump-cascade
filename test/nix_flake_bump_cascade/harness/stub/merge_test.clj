@@ -49,6 +49,22 @@
         (is (= "not-open o/app-1#1" (first (str/split-lines (slurp report))))))
       (is (= 2 (count (forge/calls w "merge-pull-requests")))))))
 
+(deftest pull-requests-are-named-without-case
+  (forge/with-world [w cases/nothing-behind]
+    (forge/push-branch! w "o/leaf" "change" {"lib.nix" "a\n"} "Change lib")
+    (forge/open-pull-request! w "o/leaf" "change")
+    (let [list-file (forge/path w "merge-list.txt")
+          report (forge/path w "merge-report.txt")
+          merge! #(forge/run w {:env %} "merge-pull-requests" "--from" list-file "--report" report)]
+      (spit list-file "O/Leaf#1\n")
+      (testing "one left by a name of another case stays open"
+        (is (zero? (:exit (merge! {"STUB_MERGE_LEAVE" "o/LEAF#1"}))))
+        (is (= "left O/Leaf#1\n" (slurp report)))
+        (is (= "OPEN" (get (forge/pull-request w "o/leaf" 1) "state"))))
+      (testing "and merges by that name"
+        (is (zero? (:exit (merge! {}))))
+        (is (= "MERGED" (get (forge/pull-request w "o/leaf" 1) "state")))))))
+
 (deftest the-exit-code-is-the-environments
   (forge/with-world [w cases/nothing-behind]
     (let [list-file (forge/path w "empty.txt")]

@@ -104,14 +104,14 @@
                             (str/join "\n" (map #(str "- " (subs (:sha %) 0 7) " " (:subject %)) commits)))))}))
 
 (defn- pulls-of [repository]
-  (filter #(= repository (get % "repository")) (get (common/read-state) "pulls")))
+  (filter #(common/same-repository? repository (get % "repository")) (get (common/read-state) "pulls")))
 
 (defn- sync-mode [{:keys [mode opts]}]
   (let [quiet? (:quiet opts)
         fail (fn [code message] (exit! code message false))
-        repository (or (:repo opts) (common/repository-of-dir (str (fs/cwd)))
-                       (fail 2 "can't tell the repository: pass --repo <owner/repo>"))
-        _ (when-not (common/forge-repository? repository) (fail 2 (str "can't tell the repository " repository)))
+        given (or (:repo opts) (common/repository-of-dir (str (fs/cwd)))
+                  (fail 2 "can't tell the repository: pass --repo <owner/repo>"))
+        repository (or (common/forge-name given) (fail 2 (str "can't tell the repository " given)))
         o {:git-dir (common/forge-path repository)}
         by-number (when (:pr opts)
                     (or (first (filter #(= (parse-long (:pr opts)) (get % "number")) (pulls-of repository)))
@@ -170,7 +170,8 @@
                  (fail 1 (str "gh api --method POST repos/" repository "/pulls failed"))
                  (let [state (common/update-state!
                               (fn [state]
-                                (let [mine (filter #(= repository (get % "repository")) (get state "pulls"))]
+                                (let [mine (filter #(common/same-repository? repository (get % "repository"))
+                                                   (get state "pulls"))]
                                   (update state "pulls" (fnil conj [])
                                           {"repository" repository
                                            "number" (inc (reduce max 0 (map #(get % "number") mine)))
@@ -192,7 +193,8 @@
                     (fn [state]
                       (update state "pulls"
                               (fn [pulls]
-                                (mapv #(if (and (= repository (get % "repository")) (= (get pr "number") (get % "number")))
+                                (mapv #(if (and (common/same-repository? repository (get % "repository"))
+                                                (= (get pr "number") (get % "number")))
                                          (-> % (assoc "title" title "body" body) (dissoc "bodyEditedByHand"))
                                          %)
                                       pulls)))))

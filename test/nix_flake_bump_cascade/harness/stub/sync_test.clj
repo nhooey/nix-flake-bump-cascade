@@ -5,7 +5,10 @@
    [clojure.test :refer [deftest is testing]]
    [nix-flake-bump-cascade.harness.cases :as cases]
    [nix-flake-bump-cascade.harness.forge :as forge]
+   [nix-flake-bump-cascade.harness.lock :as lock]
    [nix-flake-bump-cascade.harness.stub.sync :as sync]))
+
+(def ^:private empty-lock (lock/write-lock lock/empty-lock))
 
 (deftest arguments-are-parsed-as-the-real-program-parses-them
   (is (= {:mode "sync" :opts {:repo "o/n" :head "b"}} (sync/parse-args ["--repo" "o/n" "--head=b"])))
@@ -20,9 +23,17 @@
 (defn- program [w dir & args]
   (apply forge/run w {:dir dir} "create-or-update-pull-request.sh" args))
 
+(deftest the-repository-is-named-without-case
+  (forge/with-world [w cases/nothing-behind]
+    (forge/push-branch! w "o/mid" "bump" {"flake.lock" empty-lock} "Bump")
+    (let [dir (forge/checkout w "o/mid")]
+      (forge/git! w "o/mid" "switch" "--quiet" "bump")
+      (is (= "created https://github.com/o/mid/pull/1\n" (:out (program w dir "sync" "--repo" "O/MID"))))
+      (is (= "in sync: https://github.com/o/mid/pull/1\n" (:out (program w dir "sync" "--repo" "o/Mid")))))))
+
 (deftest sync-opens-one-pull-request-a-branch
   (forge/with-world [w cases/nothing-behind]
-    (let [head (forge/push-branch! w "o/mid" "bump-leaf" {"flake.lock" "{}\n"}
+    (let [head (forge/push-branch! w "o/mid" "bump-leaf" {"flake.lock" empty-lock}
                                    "Bump leaf\n\nThe leaf moved.\n\nCo-Authored-By: someone <s@example.org>")
           dir (forge/checkout w "o/mid")
           sync #(program w dir "--repo" "o/mid" "--head" "bump-leaf" "--base" "master")]
@@ -76,7 +87,7 @@
 
 (deftest sync-fails-where-told-or-where-github-would
   (forge/with-world [w cases/nothing-behind]
-    (forge/push-branch! w "o/mid" "bump" {"flake.lock" "{}\n"} "Bump")
+    (forge/push-branch! w "o/mid" "bump" {"flake.lock" empty-lock} "Bump")
     (let [dir (forge/checkout w "o/mid")]
       (forge/git! w "o/mid" "switch" "--quiet" "bump")
       (let [{:keys [exit err]} (forge/run w {:dir dir :env {"STUB_SYNC_FAIL" "the read-back differs"}}
@@ -100,7 +111,7 @@
 
 (deftest sync-can-be-held-and-killed
   (forge/with-world [w cases/nothing-behind]
-    (forge/push-branch! w "o/mid" "bump" {"flake.lock" "{}\n"} "Bump")
+    (forge/push-branch! w "o/mid" "bump" {"flake.lock" empty-lock} "Bump")
     (forge/git! w "o/mid" "switch" "--quiet" "bump")
     (forge/hold! w "sync")
     (let [proc (forge/start w {:dir (forge/checkout w "o/mid")} "create-or-update-pull-request.sh" "sync")]

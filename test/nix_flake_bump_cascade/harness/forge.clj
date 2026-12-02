@@ -12,25 +12,38 @@
        :files {\"README.md\" \"text\"}}
 
   Each flake, by directory, `\"\"` the root, names its inputs as
-  `harness.lock/input` takes them: an `owner/name` in the table, a map
-  with `:dir`, `:ref`, `:type \"git\"` and `:inputs` follows, an
-  `:external` repository outside the forge, at a fixed revision, or a
-  `{:follows \"a/b\"}`. Each repository starts with one commit of its
-  `:files`. Each flake is then committed alone, its `flake.nix` and the
-  `flake.lock` the nix stub's `flake update` writes for it, an input's
-  flake before the flakes that name it, so its lock pins each input at
-  the tip of that moment, with the input's own lock grafted in as Nix
-  grafts it; a cycle is broken at the first flake left by repository
-  and directory. Last, each of the world's `:commits`, `{:repository
-  :files :message}`, lands on its repository's default branch, a file
-  whose text is nil removed.
+  `harness.flake-nix/input` takes them: an `owner/name` in the table, a
+  map with `:dir`, `:ref`, `:flake false` and `:inputs` follows, an
+  `:external` repository outside the forge, or a `{:follows \"a/b\"}`.
+  Each names its repository as `git+ssh://git@github.com/<owner>/<name>`,
+  which the world's git configuration redirects, owner by owner, to the
+  bare repositories, so real Nix locks it, offline.
 
-  The world's directory holds `forge/`, `checkouts/`, `bin/` (the stubs),
-  `stub/` (their state), `home/`, `state/` (`XDG_STATE_HOME`) and
-  `config/`. Every command the harness runs gets the world's environment:
-  that `PATH`, `STUB_ROOT`, a git identity, no system or global git
-  configuration, `GIT_ALLOW_PROTOCOL=file`, and no other `GIT_*`, `GH_*`
-  or `GITHUB_TOKEN`.
+  Each repository starts with one commit of its `:files` and, in each
+  flake's directory, a `flake.nix` without inputs, so a flake that a
+  cycle or the flake itself names is a flake before it is locked. Each
+  flake is then committed alone, its `flake.nix` and the `flake.lock`
+  `nix flake lock` writes for it, an input's flake before the flakes that
+  name it, so its lock pins each input at the tip of that moment; a
+  cycle is broken at the first flake left by repository and directory.
+  An `:external` input's repository is a bare repository of one such
+  commit, on its `:ref` or `main`, under `elsewhere/`, which the `gh`
+  stub doesn't serve. Last, each of the world's `:commits`, `{:repository
+  :files :message}`, lands on its repository's default branch, a file
+  whose text is nil removed. Every commit has the date `commit-date`, so
+  one world's revisions are the same in each build.
+
+  The world's directory holds `forge/`, `elsewhere/`, `checkouts/`,
+  `bin/` (the stubs), `stub/` (their state), `home/`, `state/`
+  (`XDG_STATE_HOME`), `config/` and `cache/` (`XDG_CACHE_HOME`, Nix's git
+  cache). Every command the harness runs gets the world's environment:
+  that `PATH`, `STUB_ROOT`, a git identity and date, no system git
+  configuration, the global one holding the redirects,
+  `GIT_ALLOW_PROTOCOL=file`, `GIT_SSH_COMMAND=false`, a proxy that
+  refuses every connection, Nix's store, state and configuration in the
+  run's Nix home, `nix-home`, and no other `GIT_*`, `GH_*`, `NIX_*` or
+  proxy variable, or `GITHUB_TOKEN`; so a Nix fetch that no redirect
+  serves fails rather than reach the network.
 
   Each bare repository's `pre-receive` hook waits at the hold lever
   `push`, and refuses a push while `refuse-pushes!` says so."
@@ -44,7 +57,14 @@
    [nix-flake-bump-cascade.harness.git :as git]
    [nix-flake-bump-cascade.harness.lock :as lock]
    [nix-flake-bump-cascade.harness.stub.common :as common]
-   [nix-flake-bump-cascade.harness.stub.nix :as nix-stub]))
+   [nix-flake-bump-cascade.harness.stub.nix :as nix-stub])
+  (:import
+   (java.nio.file.attribute PosixFilePermission)
+   (java.util HashSet)))
+
+(def commit-date
+  "The author and committer date of every commit a world's git makes."
+  "@1700000000 +0000")
 
 (def update-marker
   "A file in a flake's directory that makes the nix stub's `flake update`
@@ -74,14 +94,27 @@
 
 (defn flakes
   "The flakes of `table`, each `{:repository :dir :inputs}`, inputs as
-  `harness.lock/input` gives them, sorted by repository and directory."
+  `harness.flake-nix/input` gives them, sorted by repository and
+  directory."
   [table]
   (sort-by (juxt :repository :dir)
            (for [[repository {:keys [flakes]}] table
                  [dir {:keys [inputs]}] flakes]
              {:repository repository
               :dir dir
-              :inputs (update-vals (or inputs {}) lock/input)})))
+              :inputs (update-vals (or inputs {}) flake-nix/input)})))
+
+(defn externals
+  "Each `:external` input of `table`, `{:repository :ref}`, sorted."
+  [table]
+  (->> (flakes table)
+       (mapcat (comp vals :inputs))
+       (filter :external)
+       (map #(select-keys % [:repository :ref]))
+       distinct
+       (sort-by (juxt :repository :ref))))
+
+(defn- owner [repository] (first (str/split repository #"/" 2)))
 
 (defn- flake-id [{:keys [repository dir]}] [repository (or dir "")])
 
@@ -112,7 +145,9 @@
 
 (defn check-table
   "Throws when an input of `table` names a repository the table lacks,
-  unless it is `:external`."
+  unless it is `:external`, and when an external repository's owner owns
+  a repository of the table, since the world redirects each owner to
+  one folder."
   [table]
   (doseq [{:keys [repository dir inputs]} (flakes table)
           [n spec] inputs
@@ -120,6 +155,11 @@
     (throw (ex-info (str repository " " (pr-str dir) " input " n " names " (:repository spec)
                          ", which the table lacks")
                     {:repository repository :input (:repository spec)})))
+  (let [owners (set (map owner (keys table)))]
+    (doseq [{:keys [repository]} (externals table)
+            :when (owners (owner repository))]
+      (throw (ex-info (str "external " repository "'s owner owns a repository of the table")
+                      {:repository repository}))))
   table)
 
 ;; Paths and the environment.
@@ -128,29 +168,98 @@
 
 (defn bare [world repository] (path world "forge" (str repository ".git")))
 
+(defn external-bare
+  "The bare repository of the external repository `repository`."
+  [world repository]
+  (path world "elsewhere" (str repository ".git")))
+
 (defn checkout [world repository] (path world "checkouts" repository))
 
 (defn default-branch [world repository]
   (get-in world [:table repository :default-branch] "master"))
 
+(defn- temporary-folder []
+  (or (System/getenv "TMPDIR") (System/getProperty "java.io.tmpdir")))
+
+(defn- test-root
+  "The directory whose files are the harness's namespaces, the stubs'
+  classpath."
+  []
+  (if-let [here (io/resource "nix_flake_bump_cascade/harness/forge.clj")]
+    (str (-> (io/file here) fs/canonicalize fs/parent fs/parent fs/parent))
+    (throw (ex-info "the harness can't find its own source on the classpath" {}))))
+
+(defn- remove-tree!
+  "Removes the directory `dir`, a Nix store's read-only directories too,
+  each made writable by its owner first."
+  [dir]
+  (when (fs/exists? dir)
+    (fs/walk-file-tree dir {:pre-visit-dir (fn [d _]
+                                             (fs/set-posix-file-permissions
+                                              d (doto (HashSet. (fs/posix-file-permissions d))
+                                                  (.add PosixFilePermission/OWNER_WRITE)))
+                                             :continue)})
+    (fs/delete-tree dir)))
+
+(def ^:private nix-home*
+  (delay
+    (let [nix (or (some-> (fs/which "nix") fs/canonicalize str)
+                  (throw (ex-info "nix isn't on PATH: the harness locks its flakes with real Nix" {})))
+          dir (str (fs/canonicalize (fs/create-temp-dir {:dir (temporary-folder) :prefix "cascade-nix-"})))]
+      (doseq [d ["store" "state" "log" "etc" "var"]] (fs/create-dirs (fs/path dir d)))
+      (fs/copy (fs/path (test-root) "resources" "harness" "nix.conf") (fs/path dir "etc" "nix.conf"))
+      (.addShutdownHook (Runtime/getRuntime) (Thread. #(remove-tree! dir)))
+      {:dir dir :nix nix})))
+
+(defn nix-home
+  "The run's Nix home, made once a run and removed at its end, which
+  every world shares, Nix's store being content-addressed:
+  `{:dir :nix}`, `:nix` the real `nix` on the harness's `PATH`, and
+  `:dir` holding Nix's `store/`, `state/`, `log/`, `var/` and
+  `etc/nix.conf`, a copy of `test/resources/harness/nix.conf`."
+  []
+  @nix-home*)
+
+(def ^:private refusing-proxy
+  "A proxy no connection reaches, for Nix's and git's HTTP."
+  "http://127.0.0.1:9")
+
 (defn env
   "The variables the world sets for each command it runs."
   [world]
-  {"STUB_ROOT" (:root world)
-   "PATH" (str (path world "bin") ":" (System/getenv "PATH"))
-   "HOME" (path world "home")
-   "XDG_STATE_HOME" (path world "state")
-   "XDG_CONFIG_HOME" (path world "config")
-   "XDG_CACHE_HOME" (path world "cache")
-   "GIT_CONFIG_NOSYSTEM" "1"
-   "GIT_CONFIG_GLOBAL" (path world "home" ".gitconfig")
-   "GIT_TERMINAL_PROMPT" "0"
-   "GIT_ALLOW_PROTOCOL" "file"
-   "GIT_AUTHOR_NAME" "test" "GIT_AUTHOR_EMAIL" "test@example.org"
-   "GIT_COMMITTER_NAME" "test" "GIT_COMMITTER_EMAIL" "test@example.org"})
+  (let [{nix-dir :dir nix :nix} (nix-home)
+        nix-path (fn [& parts] (str (apply fs/path nix-dir parts)))]
+    (merge
+     {"STUB_ROOT" (:root world)
+      "STUB_REAL_NIX" nix
+      "PATH" (str (path world "bin") ":" (System/getenv "PATH"))
+      "HOME" (path world "home")
+      "XDG_STATE_HOME" (path world "state")
+      "XDG_CONFIG_HOME" (path world "config")
+      "XDG_CACHE_HOME" (path world "cache")
+      "GIT_CONFIG_NOSYSTEM" "1"
+      "GIT_CONFIG_GLOBAL" (path world "home" ".gitconfig")
+      "GIT_TERMINAL_PROMPT" "0"
+      "GIT_ALLOW_PROTOCOL" "file"
+      "GIT_SSH_COMMAND" "false"
+      "GIT_AUTHOR_NAME" "test" "GIT_AUTHOR_EMAIL" "test@example.org"
+      "GIT_COMMITTER_NAME" "test" "GIT_COMMITTER_EMAIL" "test@example.org"
+      "GIT_AUTHOR_DATE" commit-date "GIT_COMMITTER_DATE" commit-date
+      "NIX_REMOTE" ""
+      "NIX_STORE_DIR" (nix-path "store")
+      "NIX_STATE_DIR" (nix-path "state")
+      "NIX_LOG_DIR" (nix-path "log")
+      "NIX_LOCALSTATE_DIR" (nix-path "var")
+      "NIX_CONF_DIR" (nix-path "etc")
+      "NIX_USER_CONF_FILES" (nix-path "etc" "nix.conf")}
+     (into {} (for [v ["http_proxy" "https_proxy" "all_proxy"]
+                    variable [v (str/upper-case v)]]
+                [variable refusing-proxy])))))
 
 (defn- left-out? [variable]
-  (or (str/starts-with? variable "GIT_") (str/starts-with? variable "GH_") (= "GITHUB_TOKEN" variable)))
+  (or (some #(str/starts-with? variable %) ["GIT_" "GH_" "NIX_"])
+      (= "GITHUB_TOKEN" variable)
+      (#{"http_proxy" "https_proxy" "all_proxy" "no_proxy"} (str/lower-case variable))))
 
 (defn process-env
   "The whole environment of a command the world runs, from `base`, by
@@ -207,8 +316,13 @@
   [world repository & args]
   (apply git/git (in-bare world repository) args))
 
-(defmacro ^:private in-world [world & body]
-  `(binding [common/*root* (:root ~world)] ~@body))
+(defmacro ^:private in-world
+  "Runs `body`, a stub's code run in this process, with the world's stub
+  root and git environment."
+  [world & body]
+  `(binding [common/*root* (:root ~world)
+             git/*env* (process-env ~world)]
+     ~@body))
 
 ;; Reading the forge.
 
@@ -242,8 +356,8 @@
     []))
 
 (defn calls
-  "The stub calls recorded, each `{\"program\" \"args\" \"cwd\"}`, of
-  `program` alone when given."
+  "The stub calls recorded, each a map with the keys `program`, `args`
+  and `cwd`, of `program` alone when given."
   ([world] (read-jsonl (path world "stub" "calls.jsonl")))
   ([world program] (filterv #(= program (get % "program")) (calls world))))
 
@@ -364,9 +478,9 @@
     (get (last (get state "pulls")) "number")))
 
 (defn update-pull-request!
-  "Merges `fields`, such as `{\"state\" \"CLOSED\"}`, a
-  `statusCheckRollup` or `{\"bodyEditedByHand\" true}`, into
-  `repository`'s pull request `number`."
+  "Merges `fields`, a map of `gh pr view --json` field names to values,
+  such as `state`, `statusCheckRollup` or the stub's own
+  `bodyEditedByHand`, into `repository`'s pull request `number`."
   [world repository number fields]
   (in-world world
     (common/update-state!
@@ -378,9 +492,11 @@
                           %)
                        pulls)))))))
 
-(defn- sh-path [] (str (or (fs/which "sh") "/bin/sh")))
-
-(defn- refusal [world repository] (path world "stub" "refuse-pushes" repository))
+(defn- refusal
+  "The refusal file of `repository`, under the forge's spelling of its
+  name, as the `pre-receive` hook reads it from the repository's folder."
+  [world repository]
+  (path world "stub" "refuse-pushes" (or (in-world world (common/forge-name repository)) repository)))
 
 (defn refuse-pushes!
   "Makes `repository`'s bare repository refuse every push with `message`."
@@ -395,14 +511,6 @@
 
 ;; Building the world.
 
-(defn- test-root
-  "The directory whose files are the harness's namespaces, the stubs'
-  classpath."
-  []
-  (if-let [here (io/resource "nix_flake_bump_cascade/harness/forge.clj")]
-    (str (-> (io/file here) fs/canonicalize fs/parent fs/parent fs/parent))
-    (throw (ex-info "the harness can't find its own source on the classpath" {}))))
-
 (defn- write-executable! [file text]
   (fs/create-dirs (fs/parent file))
   (spit (str file) text)
@@ -416,67 +524,120 @@
         classpath (test-root)]
     (doseq [[command ns] stubs]
       (write-executable! (path world "bin" command)
-                         (str "#!" (sh-path) "\n"
+                         (str "#!/bin/sh\n"
                               "exec '" bb "' --classpath '" classpath "' --main " ns " \"$@\"\n")))))
 
 (defn- pre-receive
-  "The `pre-receive` hook of `repository`: it waits while the lever
-  `push` is held, then refuses the push with the refusal's text when
-  there is one, both under `$STUB_ROOT`, so a copied world keeps it."
-  [repository]
-  (str "#!" (sh-path) "\n"
-       "[ -n \"$STUB_ROOT\" ] || exit 0\n"
-       "hold=\"$STUB_ROOT/stub/holds/push\"\n"
-       "if [ -e \"$hold\" ]; then\n"
-       "  echo $$ >>\"$hold.started\"\n"
-       "  while [ -e \"$hold\" ]; do sleep 0.05; done\n"
-       "fi\n"
-       "refusal=\"$STUB_ROOT/stub/refuse-pushes/" repository "\"\n"
-       "if [ -e \"$refusal\" ]; then cat \"$refusal\" >&2; echo >&2; exit 1; fi\n"))
+  "The `pre-receive` hook every bare repository gets: it waits while the
+  lever `push` is held, then refuses a push while `refuse-pushes!` says
+  so."
+  []
+  (fs/path (test-root) "resources" "harness" "pre-receive.sh"))
+
+(defn- flake-path
+  "The path of `file` in the flake directory `dir`, `\"\"` the root."
+  [dir file]
+  (if (str/blank? dir) file (str dir "/" file)))
+
+(defn- description [repository dir]
+  (str repository (when-not (str/blank? dir) (str " " dir))))
+
+(defn- unlocked-flake
+  "The `flake.nix` a flake has before it is locked: without inputs."
+  [repository dir]
+  (flake-nix/write (str (description repository dir) ", before its inputs") {}))
+
+(defn- write-redirects!
+  "Writes the world's global git configuration: each owner's
+  `ssh://git@github.com/<owner>/` redirected with `insteadOf` to its
+  folder of bare repositories, `forge/<owner>/` or, for an external
+  repository, `elsewhere/<owner>/`, where git finds `<name>.git` for
+  `<name>`. An owner's prefix ends in `/`, so it matches no other owner."
+  [world]
+  (let [file (path world "home" ".gitconfig")
+        owners (concat (for [repository (keys (:table world))] [(owner repository) "forge"])
+                       (for [{:keys [repository]} (externals (:table world))] [(owner repository) "elsewhere"]))]
+    (fs/delete-if-exists file)
+    (doseq [[o folder] (sort (distinct owners))]
+      (git/git {:env (process-env world)} "config" "--file" file "--add"
+               (str "url." (str (fs/path (:root world) folder o)) "/.insteadOf")
+               (str flake-nix/github-ssh o "/")))))
 
 (defn- start-repository!
   "Makes `repository`'s bare repository, with its hook, and its checkout,
-  with one commit of the table's `:files`, pushed."
+  with one commit of the table's `:files` and a `flake.nix` without
+  inputs in each flake's directory, pushed."
   [world repository]
   (let [branch (default-branch world repository)
-        files (merge {"README.md" (str "# " repository "\n")} (get-in world [:table repository :files]))]
+        files (merge {"README.md" (str "# " repository "\n")}
+                     (into {} (for [dir (keys (get-in world [:table repository :flakes]))]
+                                [(flake-path dir "flake.nix") (unlocked-flake repository dir)]))
+                     (get-in world [:table repository :files]))]
     (fs/create-dirs (fs/parent (bare world repository)))
     (fs/create-dirs (checkout world repository))
-    (git/git {:env (process-env world)} "init" "--quiet" "--bare" (str "--initial-branch=" branch) (bare world repository))
-    (write-executable! (fs/path (bare world repository) "hooks" "pre-receive") (pre-receive repository))
+    (git/git {:dir (:root world) :env (process-env world)}
+             "init" "--quiet" "--bare" (str "--initial-branch=" branch) (bare world repository))
+    (let [hook (fs/path (bare world repository) "hooks" "pre-receive")]
+      (fs/copy (pre-receive) hook {:replace-existing true})
+      (fs/set-posix-file-permissions hook "rwxr-xr-x"))
     (git! world repository "init" "--quiet" (str "--initial-branch=" branch))
     (git! world repository "remote" "add" "origin" (bare world repository))
     (write-files! world repository files)
     (git! world repository "commit" "--quiet" "--message" (str "Start " repository))
     (git! world repository "push" "--quiet" "--set-upstream" "origin" branch)))
 
+(defn- start-external!
+  "Makes the external repository `repository`'s bare repository, with
+  one commit, on `ref` or `main`, of a root `flake.nix` without inputs."
+  [world {:keys [repository ref]}]
+  (let [branch (or ref "main")
+        o {:git-dir (external-bare world repository) :env (process-env world)}
+        blob (do (fs/create-dirs (fs/parent (external-bare world repository)))
+                 (git/git {:env (process-env world)} "init" "--quiet" "--bare" (str "--initial-branch=" branch)
+                          (external-bare world repository))
+                 (git/git (assoc o :in (unlocked-flake repository "")) "hash-object" "-w" "--stdin"))
+        tree (git/git (assoc o :in (str "100644 blob " blob "\tflake.nix\n")) "mktree")
+        commit (git/git o "commit-tree" tree "-m" (str "Start " repository))]
+    (git/git o "update-ref" (str "refs/heads/" branch) commit)))
+
+(defn lock-flake!
+  "Runs real Nix's `nix flake lock` in `dir`, in the world's environment,
+  past the nix stub, and returns the `flake.lock` it writes, or nil for a
+  flake without inputs, for which Nix writes none; throws with Nix's
+  standard error when it fails."
+  [world dir]
+  (let [{:keys [exit err]} (run world {:dir (str dir)} (:nix (nix-home)) "flake" "lock")
+        file (fs/path dir "flake.lock")]
+    (when-not (zero? exit)
+      (throw (ex-info (str "nix flake lock in " dir " exited " exit ": " err) {:dir (str dir) :err err})))
+    (when (fs/exists? file) (slurp (str file)))))
+
 (defn- commit-flake!
-  "Commits the flake `flake`: its `flake.nix`, and the `flake.lock` the
-  nix stub's `flake update` writes for it, each input at its tip."
+  "Commits the flake `flake`: its `flake.nix`, and the `flake.lock` real
+  Nix writes for it, each input at its tip, when it has inputs."
   [world {:keys [repository dir inputs]}]
   (sync-checkout! world repository)
-  (let [prefix (if (str/blank? dir) "" (str dir "/"))
+  (let [nix (flake-nix/write (description repository dir) inputs)
         flake-dir (fs/path (checkout world repository) (or dir ""))
-        nix (flake-nix/write (str repository (when-not (str/blank? dir) (str " " dir))) inputs)]
-    (fs/create-dirs flake-dir)
-    (spit (str (fs/path flake-dir "flake.nix")) nix)
+        _ (write-files! world repository {(flake-path dir "flake.nix") nix})
+        lock (lock-flake! world flake-dir)]
     (commit! world repository
-             {(str prefix "flake.nix") nix
-              (str prefix "flake.lock") (lock/write-lock (:lock (in-world world (nix-stub/relock (str flake-dir) []))))}
+             (cond-> {(flake-path dir "flake.nix") nix}
+               lock (assoc (flake-path dir "flake.lock") lock))
              (str "Lock " (if (str/blank? dir) "the root flake" dir)))))
 
 (defn world!
   "Builds the world `spec`, `{:repositories <table> :commits [...]}`, in
   the new directory `dir`, by default one under `$TMPDIR`, and returns it:
   `{:root :table}`, for the functions of this namespace."
-  ([spec] (world! (str (fs/create-temp-dir {:dir (or (System/getenv "TMPDIR") (System/getProperty "java.io.tmpdir"))
-                                             :prefix "cascade-world-"}))
-                  spec))
+  ([spec] (world! (str (fs/create-temp-dir {:dir (temporary-folder) :prefix "cascade-world-"})) spec))
   ([dir {:keys [repositories commits]}]
    (let [world {:root (str (fs/canonicalize dir)) :table (check-table repositories)}]
      (doseq [d ["home" "state" "config" "cache" "stub"]] (fs/create-dirs (path world d)))
+     (write-redirects! world)
      (write-stubs! world)
      (doseq [repository (sort (keys repositories))] (start-repository! world repository))
+     (doseq [external (externals repositories)] (start-external! world external))
      (doseq [flake (build-order (flakes repositories))] (commit-flake! world flake))
      (doseq [{:keys [repository files message]} commits]
        (commit! world repository files (or message (str "Change " repository))))
@@ -495,15 +656,18 @@
         world)))
 
 (defn copy-world!
-  "A copy of `world` in a new directory, each checkout's origin its own
-  copy of the bare repository."
+  "A copy of `world` in a new directory, its redirects to its own bare
+  repositories, each checkout's origin its own copy of the bare
+  repository, and its index refreshed, so the copy's new file stats don't
+  read as changes."
   [world]
-  (let [dir (fs/create-temp-dir {:dir (or (System/getenv "TMPDIR") (System/getProperty "java.io.tmpdir"))
-                                 :prefix "cascade-world-"})
+  (let [dir (fs/create-temp-dir {:dir (temporary-folder) :prefix "cascade-world-"})
         copy (assoc world :root (str (fs/canonicalize dir)))]
     (fs/copy-tree (:root world) (:root copy) {:copy-attributes true :replace-existing true})
+    (write-redirects! copy)
     (doseq [repository (keys (:table world))]
-      (git! copy repository "remote" "set-url" "origin" (bare copy repository)))
+      (git! copy repository "remote" "set-url" "origin" (bare copy repository))
+      (git/run (in-checkout copy repository) "update-index" "-q" "--refresh"))
     copy))
 
 (defmacro with-world

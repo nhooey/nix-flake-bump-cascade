@@ -76,7 +76,7 @@
         "contents" [:contents (assoc base :path joined :ref (get query "ref"))]
         "compare" (let [[a b] (str/split joined #"\.\.\.?" 2)]
                     (if (and a b) [:compare (assoc base :base a :head b)] [nil base]))
-        "branches" [:branch (assoc base :branch joined)]
+        "branches" (if (str/blank? joined) [nil base] [:branch (assoc base :branch joined)])
         "pulls" (case (count (rest more))
                   0 [:pulls base]
                   1 (if-let [n (parse-long (second more))] [:pull (assoc base :number n)] [nil base])
@@ -84,8 +84,8 @@
         "git" (let [[kind & ref] (rest more)
                     ref (str/join "/" ref)]
                 (case kind
-                  "trees" [:tree (assoc base :ref ref)]
-                  ("ref" "refs") (if (str/starts-with? ref "heads/")
+                  "trees" (if (str/blank? ref) [nil base] [:tree (assoc base :ref ref)])
+                  ("ref" "refs") (if (and (str/starts-with? ref "heads/") (not= "heads/" ref))
                                    [:ref (assoc base :branch (subs ref 6))]
                                    [nil base])
                   [nil base]))
@@ -265,15 +265,23 @@
                                 "UNKNOWN")
                               "UNKNOWN"))})))
 
+(def ^:private test-merge-date
+  "The author and committer date of every test merge commit, so one base
+  and head always give the same commit."
+  "@0 +0000")
+
 (defn- merge-commit-sha
   "The pull request's merge commit when merged; when open and mergeable,
-  a test merge commit of its head into its base, as GitHub keeps one."
+  a test merge commit of its head into its base, as GitHub keeps one,
+  the same commit until the base or the head moves."
   [pr v]
   (or (get-in v ["mergeCommit" "oid"])
       (when (and (= "OPEN" (v "state")) (= "MERGEABLE" (v "mergeable")))
         (when-let [{:keys [base head tree]} (test-merge (get pr "repository") (v "baseRefName") (v "headRefName"))]
           (when tree
-            (git/git (opts-of (get pr "repository")) "commit-tree" tree "-p" base "-p" head
+            (git/git (assoc (opts-of (get pr "repository"))
+                            :extra-env {"GIT_AUTHOR_DATE" test-merge-date "GIT_COMMITTER_DATE" test-merge-date})
+                     "commit-tree" tree "-p" base "-p" head
                      "-m" (str "Merge " head " into " base)))))))
 
 (defn- pull-rest
@@ -293,7 +301,7 @@
                      "mergeable" (case (v "mergeable") "MERGEABLE" true "CONFLICTING" false nil)))))
 
 (defn- pulls-of [repository]
-  (filter #(= repository (get % "repository")) (get (common/read-state) "pulls")))
+  (filter #(common/same-repository? repository (get % "repository")) (get (common/read-state) "pulls")))
 
 (def ^:private state-filters
   {"open" #{"OPEN"} "closed" #{"CLOSED" "MERGED"} "merged" #{"MERGED"} "all" #{"OPEN" "CLOSED" "MERGED"}})
@@ -318,7 +326,8 @@
        :body (->> (pulls-of repository)
                   (filter #(states (get % "state")))
                   (filter #(or (nil? head-branch)
-                               (and (= head-owner owner) (= head-branch (get % "headRefName")))))
+                               (and (common/same-repository? head-owner owner)
+                                    (= head-branch (get % "headRefName")))))
                   (filter #(or (nil? base) (= base (get % "baseRefName"))))
                   newest-first
                   (drop (* per-page (dec page)))
@@ -380,7 +389,8 @@
         jq (common/fail! "the `--slurp` option is not supported with `--jq` or `--template`")))
     (when (or (nil? endpoint) (seq extra) (not= "GET" method) (nil? kind))
       (unexpected (cons "api" args)))
-    (let [answer (fn [params]
+    (let [params (update params :repository #(or (common/forge-name %) %))
+          answer (fn [params]
                    (if-not (common/forge-repository? (:repository params))
                      (not-found)
                      (case kind
@@ -476,10 +486,10 @@
 
 (defn- repo-view [args]
   (let [opts (or (parse-flags args {"--json" :json "--jq" :jq "-q" :jq} {}) (unexpected (concat ["repo" "view"] args)))
-        repository (or (first (:positional opts)) (repository-for opts))
+        given (or (first (:positional opts)) (repository-for opts))
+        repository (or (common/forge-name given)
+                       (common/fail! (str "GraphQL: Could not resolve to a Repository with the name '" given "'.")))
         [owner name] (str/split repository #"/")]
-    (when-not (common/forge-repository? repository)
-      (common/fail! (str "GraphQL: Could not resolve to a Repository with the name '" repository "'.")))
     (let [view {"nameWithOwner" repository "name" name "owner" {"login" owner}
                 "url" (html repository) "defaultBranchRef" {"name" (default-branch repository)}}]
       (emit (select-fields view (or (last (:json opts)) "nameWithOwner,url")) (last (:jq opts))))))

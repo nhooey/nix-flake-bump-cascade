@@ -2,7 +2,9 @@
   "The worlds of the cascade's test cases, as `harness.forge/world!`
   takes them. Each holds the repositories of one shape of lock graph;
   the program's tests add the plan file, its scope and the changes made
-  after a snapshot. Owner `o` is in scope in each; `other` is not.")
+  after a snapshot. Owner `o` is in scope in each; `other` is not. Every
+  input is a `git+ssh://git@github.com/<owner>/<name>` reference, which
+  real Nix locks.")
 
 (def nothing-behind
   "A leaf and its consumer, the consumer's lock at the leaf's tip."
@@ -52,14 +54,15 @@
 
 (def git-ssh-input
   "A consumer naming its input as `git+ssh://git@github.com/o/private`,
-  then a change to the input."
+  with its type given, then a change to the input."
   {:repositories {"o/private" {:flakes {"" {}}}
                   "o/consumer" {:flakes {"" {:inputs {"private" {:repository "o/private" :type "git"}}}}}}
    :commits [{:repository "o/private" :files {"lib.nix" "{ }\n"} :message "Change the private flake"}]})
 
 (def sub-flake
-  "A consumer naming a sub-flake, `github:o/lib?dir=sub`, then a change
-  inside the sub-flake."
+  "A consumer naming a sub-flake,
+  `git+ssh://git@github.com/o/lib?dir=sub`, then a change inside the
+  sub-flake."
   {:repositories {"o/lib" {:flakes {"" {} "sub" {}}}
                   "o/app" {:flakes {"" {:inputs {"lib-sub" {:repository "o/lib" :dir "sub"}}}}}}
    :commits [{:repository "o/lib" :files {"sub/lib.nix" "{ }\n"} :message "Change the sub-flake"}]})
@@ -91,9 +94,9 @@
                    {:repository (str "o/leaf-" i) :files {"lib.nix" "{ }\n"} :message "Change the leaf"}))})
 
 (def rewrite-inputs
-  "A consumer naming `old`, `github:o/old-pkgs`, where the test renames
-  the input to `new`, `github:o/new-pkgs`, in its `flake.nix` and runs
-  `nix flake update --refresh new`."
+  "A consumer naming `old`, `o/old-pkgs`, where the test renames the
+  input to `new`, `o/new-pkgs`, in its `flake.nix` and runs `nix flake
+  update --refresh new`."
   {:repositories {"o/old-pkgs" {:flakes {"" {}}}
                   "o/new-pkgs" {:flakes {"" {}}}
                   "o/app" {:flakes {"" {:inputs {"old" "o/old-pkgs"}}}}}})
@@ -101,8 +104,8 @@
 (def follows
   "A base, a middle naming it, and a top naming the base and the middle,
   the middle's base following the top's, then a change to the base: the
-  top's lock holds one base node, and the middle's edge is the path
-  `[\"base\"]`."
+  top's lock holds one base node, and the middle's edge is a follows
+  path from the root through `base`."
   {:repositories {"o/base" {:flakes {"" {}}}
                   "o/mid" {:flakes {"" {:inputs {"base" "o/base"}}}}
                   "o/top" {:flakes {"" {:inputs {"base" "o/base"
@@ -110,8 +113,9 @@
    :commits [{:repository "o/base" :files {"lib.nix" "{ }\n"} :message "Change the base"}]})
 
 (def external-input
-  "A flake naming `NixOS/nixpkgs`, outside the forge, at a fixed
-  revision, beside an in-scope leaf, then a change to the leaf."
+  "A flake naming `NixOS/nixpkgs` on `nixos-unstable`, outside the forge:
+  a bare repository of one commit the `gh` stub doesn't serve, beside an
+  in-scope leaf, then a change to the leaf."
   {:repositories {"o/leaf" {:flakes {"" {}}}
                   "o/app" {:flakes {"" {:inputs {"leaf" "o/leaf"
                                                  "nixpkgs" {:repository "NixOS/nixpkgs" :ref "nixos-unstable"

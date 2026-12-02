@@ -7,7 +7,7 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 ## Layout
 
 - `flake.nix`: the dev shell, the formatter and the checks.
-- `bb.edn`: the classpath, `src/`, `resources/` and `test/`, and the `test` task.
+- `bb.edn`: the classpath, `src/` and `resources/`, and the `test` task, which adds `test/`.
 - `src/nix_flake_bump_cascade/`: the program, namespaces under `nix-flake-bump-cascade.`, pure functions in a core and side effects at the edges.
   - `main.clj`: the command line, `bb -m nix-flake-bump-cascade.main <command>`, each command's options parsed by babashka.cli.
   - `plan.clj`: pure: the plan file's schema, its YAML reading, its merge over the defaults, its validation, and `value`, the one accessor the program reads plan keys through, each key a literal string.
@@ -22,7 +22,8 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 - `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
 - `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `test/nix_flake_bump_cascade/harness/`: the test harness, described under [Tests](#tests).
-- `test/resources/`: the tests' fixture files, read by their path from the repository's top.
+- `test/resources/`: the tests' fixture files, read by their path from the repository's top, such as `flake.lock` and `flake.nix` fixtures, the bare repositories' `pre-receive` hook and the scripts tests run as children, which `nix fmt` leaves as written.
+- `nix/run-tests.sh`: the script `flake.nix`'s `checks.tests` runs `bb test` with in the sandbox.
 - `LICENSE`: the MIT License.
 
 ## Build and test
@@ -30,7 +31,8 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 - `nix develop`: the dev shell `nix-flake-bump-cascade-devshell`, with babashka, git, gh, jq, nixfmt and the treefmt wrapper.
 - `bb test`: runs every test namespace under `test/`, exiting 1 on a failure, an error or no test at all; `bb test <namespace>...` runs those named.
 - `nix fmt`: formats the tree with treefmt, nixfmt for Nix and prettier for Markdown and JSON.
-- `nix flake check`: runs `bb test` in the sandbox, with no network, and fails on any file `nix fmt` would change.
+- `nix flake check`: runs `bb test` in the sandbox, with no network and nixpkgs' `nix` for the harness's locks, and fails on any file `nix fmt` would change.
+  `bb test` outside it locks with the `nix` on `PATH`.
 
 ## Tests
 
@@ -38,19 +40,28 @@ The program's tests run it against a world of bare repositories with real git, a
 
 - **`harness.forge`:** `world!` builds a world from a table of repositories, each with its flakes and their inputs, into a temporary directory; `with-world` gives each test its own copy of a world built once a run, and removes the copy after.
   Each repository is a bare repository, `forge/<owner>/<name>.git`, with a checkout whose origin it is.
-  Each flake is committed after the flakes its inputs name, with the `flake.lock` the `nix` stub writes, pinning each input at that moment's tip.
-  An input may follow another, or be `:external`, outside the forge at a fixed revision.
-  `run` and `start` run a command in the world's environment: the stubs first on `PATH`, `STUB_ROOT`, a temporary `HOME` and `XDG_STATE_HOME`, a git identity, `GIT_ALLOW_PROTOCOL=file`, and no global git configuration or other `GIT_*` and `GH_*` variables.
+  Each repository's first commit holds a `flake.nix` without inputs in each flake's directory, so a cycle or a self-input locks.
+  Each flake is then committed after the flakes its inputs name, with the `flake.lock` real Nix's `nix flake lock` writes, pinning each input at that moment's tip; a flake without inputs has no `flake.lock`, as Nix writes none.
+  An input may follow another, or be `:external`: a bare repository of one commit under `elsewhere/`, which the `gh` stub doesn't serve.
+  Every commit has the date `forge/commit-date`, so a world's revisions are the same in each build.
+  `run` and `start` run a command in the world's environment: the stubs first on `PATH`, `STUB_ROOT`, a temporary `HOME` and `XDG_STATE_HOME`, a git identity and date, the redirects and Nix's variables below, and no other `GIT_*`, `GH_*`, `NIX_*` or proxy variables.
+  The harness's own git runs in that environment too, so a test run inside a git hook leaves the hook's repository alone.
   `commit!`, `push-branch!`, `open-pull-request!`, `update-pull-request!` and `refuse-pushes!` change the world; `tip`, `lock-at`, `locked-rev`, `pull-requests`, `calls` and `max-concurrent-checks` read it.
   `hold!` holds a lever, `nix-flake-update`, `nix-flake-check`, `sync`, `merge` or `push`, where each process that reaches it waits; `await-started` waits until enough have, and `release!` lets them go, so a test can kill a run mid-phase or run checks at once.
-- **`harness.lock` and `harness.flake-nix`:** inputs, `flake.lock` files keyed as Nix keys their nodes, and `flake.nix` files, written and read back with a parser.
+- **Real Nix, offline:** each `flake.nix` names its inputs as `git+ssh://git@github.com/<owner>/<name>`, and the world's global git configuration redirects each owner's `ssh://git@github.com/<owner>/` with `insteadOf` to its folder of bare repositories.
+  Nix runs without a daemon, its store, state and `nix.conf` (`test/resources/harness/nix.conf`: no registry, no substituter) in one Nix home a test run makes under `$TMPDIR` and removes at its end, and its git cache in the world's `XDG_CACHE_HOME`.
+  `GIT_ALLOW_PROTOCOL=file`, `GIT_SSH_COMMAND=false` and a proxy that refuses every connection make any fetch no redirect serves fail, such as a `github:` input, which no world's flake names; a lock of `type: github` is written by hand.
+- **`harness.flake-nix`:** a table's inputs, and the `flake.nix` written from them.
+- **`harness.lock`:** `flake.lock` files read from the text Nix writes, and hand-made ones written in its shape.
 - **`harness.cases`:** the world of each test case: nothing behind, one leaf behind, a three-level chain, the dev shell cycle through an aggregator with a shared leaf, a self-input, a cycle that needs `cut`, a `git+ssh` input, a sub-flake, a transitive node with an out-of-scope parent, a commit touching only an ignored path, four steps ready at once, an input to rename, an input that follows another, and an external input.
 - **`gh` stub:** answers `api` reads of repositories, commits, contents, compares, trees and branches from the bare repositories, in GitHub's REST shapes, and `pr view`, `pr list` and the pull request endpoints from `stub/pull-requests.json`.
-- **`nix` stub:** `flake update` writes the lock for the inputs `flake.nix` declares, each named, new or changed input at its tip in its bare repository; `flake check` records its start, with how many run at once, and its end in `stub/checks.jsonl`.
-  The marker file `nix-stub-update-fails` or `nix-stub-check-fails` in a flake's directory fails the update or the check with its text.
+  An open pull request's `merge_commit_sha` stays the same until its base or head moves, as on GitHub.
+- **`nix` stub:** `flake update` and `flake lock` run real Nix with the same arguments; `flake check` runs no Nix, and records its start, with how many run at once, and its end in `stub/checks.jsonl`.
+  Each takes a flake only by its directory path, such as `.`, `./sub`, an absolute path or `path:sub`; a bare `sub` fails as Nix fails on an indirect flake id with no registry entry.
+  The marker file `nix-stub-update-fails` or `nix-stub-check-fails` in a flake's directory fails the update or lock, or the check, with its text.
 - **`merge-pull-requests` stub:** merges each listed pull request in its bare repository with a merge commit and marks it merged, but those `$STUB_MERGE_LEAVE` names and those that conflict.
 - **`create-or-update-pull-request.sh` stub:** takes the real program's modes, options and exit codes, renders the range's commits, and prints `created`, `synced` or `in sync:` with the pull request's URL, or fails with `$STUB_SYNC_FAIL`.
-- **Every stub** records its arguments and directory in `stub/calls.jsonl`, and fails on a call it doesn't answer, naming it.
+- **Every stub** records its arguments and directory in `stub/calls.jsonl`, matches repository names without case, as GitHub does, and fails on a call it doesn't answer, naming it.
 
 ## Conventions
 

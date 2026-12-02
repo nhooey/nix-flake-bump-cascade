@@ -1,4 +1,4 @@
-{:paths ["src" "resources" "test"]
+{:paths ["src" "resources"]
  :tasks
  {test {:doc "Runs every test namespace under test/, a file ending in _test.clj, or those named as arguments, exiting 1 on a failure or an error."
         :extra-paths ["test"]
