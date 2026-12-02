@@ -1,0 +1,10 @@
+# A tag the YAML library has no constructor for.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+self-inputs: !ignore x

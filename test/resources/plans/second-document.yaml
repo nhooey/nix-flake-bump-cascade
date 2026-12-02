@@ -1,0 +1,11 @@
+# A plan followed by a second document.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+---
+name: autumn

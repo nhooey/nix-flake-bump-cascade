@@ -1,0 +1,2 @@
+# A YAML document, not a plan: a mapping with an explicit tag.
+a: !!map {b: 1}

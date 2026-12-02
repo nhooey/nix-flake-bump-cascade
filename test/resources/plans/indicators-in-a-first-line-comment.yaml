@@ -1,0 +1,6 @@
+# A first line's comment holding & * ! <<, before a valid plan.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main

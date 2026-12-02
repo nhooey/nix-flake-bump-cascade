@@ -1,0 +1,11 @@
+# An anchor on a scalar value.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits:
+  updates: &n 2

@@ -1,0 +1,6 @@
+# A checkout holding a NUL, which YAML writes only as a double-quoted escape.
+name: spring
+repositories:
+  octo/x:
+    checkout: "a\0b"
+    default-branch: main

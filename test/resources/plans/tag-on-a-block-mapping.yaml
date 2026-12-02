@@ -1,0 +1,11 @@
+# An explicit tag on a block mapping.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits: !!map
+  updates: 2

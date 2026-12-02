@@ -1,0 +1,10 @@
+# A NaN, which equals nothing, where the schema wants a positive integer.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits: {updates: .nan}

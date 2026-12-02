@@ -1,0 +1,10 @@
+# self-inputs given a value it doesn't take, unquoted.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+self-inputs: keep

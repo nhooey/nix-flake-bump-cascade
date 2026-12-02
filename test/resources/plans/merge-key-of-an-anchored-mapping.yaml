@@ -1,0 +1,14 @@
+# A merge key of an anchored mapping, and a second through its alias.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits:
+  <<: &per {updates: 2}
+cut: []
+skip-flakes:
+  <<: *per

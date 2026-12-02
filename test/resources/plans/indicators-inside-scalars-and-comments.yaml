@@ -1,0 +1,12 @@
+# A valid plan whose comments and scalars hold the characters of anchors,
+# aliases, tags and merge keys as text: & * ! <<
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+check:
+  default: "a & b * c ! d << e" # & * ! <<
+pull-request:
+  body: |
+    - {input}: & * ! <<

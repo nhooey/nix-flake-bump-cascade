@@ -1,0 +1,11 @@
+# limits.updates at 0, which isn't positive.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits:
+  updates: 0

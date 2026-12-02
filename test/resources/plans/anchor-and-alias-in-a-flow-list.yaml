@@ -1,0 +1,10 @@
+# An anchor and its alias inside a flow list.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+ignore-paths: [&a x, *a]

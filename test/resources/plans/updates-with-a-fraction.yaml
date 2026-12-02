@@ -1,0 +1,11 @@
+# limits.updates as a number with a fraction, written with a trailing zero.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits:
+  updates: 1.50

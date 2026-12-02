@@ -1,0 +1,11 @@
+# An anchor on a key of a flow mapping in a plan.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+flakes:
+  repositories: {&k octo/gears: discover}

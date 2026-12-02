@@ -1,0 +1,11 @@
+# A null on limits.updates, which doesn't take it.
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+  octo/gears:
+    checkout: /src/gears
+    default-branch: master
+limits:
+  updates: null

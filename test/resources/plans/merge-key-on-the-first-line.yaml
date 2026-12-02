@@ -1,0 +1,1 @@
+a: {<<: {b: 1}}  # A YAML document, not a plan: a merge key on its first line.

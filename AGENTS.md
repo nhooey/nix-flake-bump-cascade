@@ -22,7 +22,7 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 - `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
 - `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `test/nix_flake_bump_cascade/harness/`: the test harness, described under [Tests](#tests).
-- `test/resources/`: the tests' fixture files, read by their path from the repository's top, such as `flake.lock` and `flake.nix` fixtures, the bare repositories' `pre-receive` hook and the scripts tests run as children, which `nix fmt` leaves as written.
+- `test/resources/`: the tests' fixture files, read by their path from the repository's top, such as `flake.lock` and `flake.nix` fixtures, the YAML texts under `plans/` that the plan tests read, the bare repositories' `pre-receive` hook and the scripts tests run as children, which `nix fmt` leaves as written.
 - `nix/run-tests.sh`: the script `flake.nix`'s `checks.tests` runs `bb test` with in the sandbox.
 - `LICENSE`: the MIT License.
 
@@ -30,7 +30,7 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
 
 - `nix develop`: the dev shell `nix-flake-bump-cascade-devshell`, with babashka, git, gh, jq, nixfmt and the treefmt wrapper.
 - `bb test`: runs every test namespace under `test/`, exiting 1 on a failure, an error or no test at all; `bb test <namespace>...` runs those named.
-- `nix fmt`: formats the tree with treefmt, nixfmt for Nix and prettier for Markdown and JSON.
+- `nix fmt`: formats the tree with treefmt, nixfmt for Nix and prettier for Markdown, JSON and YAML.
 - `nix flake check`: runs `bb test` in the sandbox, with no network and nixpkgs' `nix` for the harness's locks, and fails on any file `nix fmt` would change.
   `bb test` outside it locks with the `nix` on `PATH`.
 
@@ -100,14 +100,20 @@ merge:
   `null` gives no value to a key whose comment says it takes null, and is an error on any other key.
 - **Usage errors**, exit 2, each naming its file and key, a value shown as the file wrote it:
   - an unknown key, naming the nearest known one;
-  - a repeated key, an anchor, an alias, a tag or a second document;
-  - a bad value, a repeated item in a list of distinct items, and two keys or items that name one repository.
+  - a repeated key, a complex key, an anchor, an alias, a tag, a merge key or a second document;
+  - a bad value, a repeated item in a list of distinct items, and two keys or items that name one repository;
+  - a NUL in a path, a directory, a command or a template.
+- **Error values** holding a control character or a line break are shown double-quoted with escapes, so each error is one line.
+- **Merge keys, anchors, aliases and tags** are found in the text outside strings and comments, since the YAML library folds a merge key into its mapping before the program sees it.
+  A comment starts at a `#` at the start of the text, after a byte order mark, or after a space, a tab, a line break, a flow indicator (`[`, `]`, `{`, `}`, `,`) or a closing quote, as the library reads one.
+  It ends at any YAML line break: line feed, carriage return, U+0085, U+2028 or U+2029.
+  Error positions count lines the same way, and a byte order mark is no column.
 - **Repository names,** `owner/name`, compare without case everywhere.
 
 | Key                 | Holds                                                                                                      |
 | ------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `name`              | the run's name, which names its state folder                                                               |
-| `repositories`      | the manifest: each `owner/name`, its checkout path and its default branch, no checkout shared              |
+| `name`              | the run's name, which names its state folder, not starting with `.` or `-`                                 |
+| `repositories`      | the manifest: each `owner/name`, its checkout path and its default branch                                  |
 | `repositories-from` | the manifest as a YAML file of its own, in place of `repositories`                                         |
 | `flakes`            | per repository, the flake directories, or `discover`: every `flake.lock` in the tip's tree                 |
 | `skip-flakes`       | per repository, the directories `discover` leaves out                                                      |
@@ -122,7 +128,9 @@ merge:
 | `merge`             | the command, as a list of arguments over `{list}` and `{report}`, and its working directory                |
 
 - **A renamed repository:** a flake whose lock names an old name of `rewrite-inputs` gets a step even when nothing is behind, and the step points the input at the new repository under its new input name; `inputs`' predicate applies to the new name.
-- **A step's branch** renders `{name}`, `{step}`, `{dirs}` and `{inputs}`, and must be a valid branch name, unique among its repository's steps.
+- **A checkout** is shared by no two repositories and inside no other's, compared without case.
+- **A branch,** a default branch or a step's, is a valid branch name that isn't `HEAD`, `FETCH_HEAD` or `ORIG_HEAD` in any case and doesn't start with `-`.
+- **A step's branch** renders `{name}`, `{step}`, `{dirs}` and `{inputs}`, and, compared without case, is unique among its repository's steps, isn't its repository's default branch, isn't a name either of the two nests inside, such as `main/x` beside `main`, and doesn't start with `refs/`, `heads/`, `tags/` or `remotes/`, which git reads as other refs' names.
 - **A `git` input** with a URL such as `ssh://git@github.com/octo/widgets` is read with a URL parser into the same `owner/name`, `ref` and `dir` a `github` input gives, `dir` `.` for the top.
 - **The program reads each plan key through `plan/value`** with literal keys. A test parses the sources and fails when the defaults file lacks a key they read, through `plan/value`, `get` or `get-in`, or when they name `plan/value` other than as the head of a call; others fail when the defaults file and the schema differ, or a key in it lacks a comment.
 - **`plan --plan <file> --show-config`** prints the effective plan as YAML, each value with the file it came from in a comment; `plan --show-defaults` prints the defaults file.

@@ -1,0 +1,13 @@
+# A valid plan with comments right after a ",", a "]", a "}" and a closing
+# quote, with no space before them, each holding & * ! <<
+name: spring
+repositories:
+  octo/widgets:
+    checkout: /src/widgets
+    default-branch: main
+ignore-paths: [a,# & * ! <<
+  b]# & * ! <<
+inputs: {owners: [octo]}# & * ! <<
+check:
+  default: "make check"# & * ! <<
+  repositories: {octo/widgets: 'make test'}# & * ! <<

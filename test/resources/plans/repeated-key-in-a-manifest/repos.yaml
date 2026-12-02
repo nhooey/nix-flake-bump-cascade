@@ -1,0 +1,5 @@
+# A manifest that gives default-branch twice.
+octo/widgets:
+  checkout: w
+  default-branch: main
+  default-branch: master
