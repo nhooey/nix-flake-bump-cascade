@@ -19,6 +19,9 @@ The program, `nix-flake-bump-cascade`, is written in babashka; this file states 
   - `journal.clj`: the journal's events, its reader and its writer.
   - `step_states.clj`: the fold from the journal's events to each step's state.
   - `state_folder.clj`: the state folder's files, the run lock and the check slots.
+  - `forge.clj`: reads repository tips, flake trees, `flake.lock` files, compares and pull request states from the forge through `gh`.
+  - `rewrite.clj`: pure: applies `rewrite-inputs` to a `flake.nix` file without touching comments or unrelated identifiers.
+  - `runner.clj`: implements `run`, `status`, `skip`, `retry` and `verify`, advancing steps concurrently under `limits.updates` and the shared check slots.
 - `resources/nix-flake-bump-cascade/defaults.yaml`: the plan file's shipped defaults, every key with a comment.
 - `test/nix_flake_bump_cascade/`: the tests, one namespace a source namespace, ending `-test`, each file ending in `_test.clj` and found by `test_runner.clj` with no list to edit.
 - `test/nix_flake_bump_cascade/harness/`: the test harness, described under [Tests](#tests).
@@ -189,7 +192,7 @@ Each key under `flakes` is a directory relative to the repository's top, `.` for
 - **A cycle** among the flakes with steps stops `plan` with exit 1, naming its edges, until `cut` names one.
   A cut cycle never settles: the cut edge's input stays at the snapshot tip while the step at its other end merges past it, so deriving again after the run finds it behind and gives a step again.
 - **A transitive node** naming a repository `inputs` takes is unreachable when its parent is unreached, at every depth: a parent that is a direct input that is a self-input, names an ignored directory, is pinned, is cut or names another ref, or a transitive parent naming no such repository or unreachable itself; no step updates it, and `plan` lists it.
-- **`plan --plan <file> --snapshot <file>`** takes the snapshot from the file, since the forge reader that takes it itself is not written yet.
+- **`plan --plan <file> [--snapshot <file>]`** reads a live snapshot from the forge, or takes one from `--snapshot <file>`.
   - It prints each round as `Round <n>`, each of its steps as `<id> on <branch>`, each input as `<dir>: <name> from <repository>: <locked> → <target> (<reasons>)`, the target a revision or `the merge of <step>`, and each step's `needs:`.
   - After the rounds come `Cut edges`, each `<flake> <dir> -> <repository> (input <name>)`, and `Unreachable nodes`, each `<flake> <dir>: <path> names <repository> at <locked>`; with no step, it prints `No step: no input is behind.`
   - `--json` prints the same as data: `rounds`, `steps`, each with its `id`, `repository`, `number`, `round`, `dirs`, `inputs`, `flakes`, `needs`, `branch` and `targets`, `cut` and `unreachable`.

@@ -705,8 +705,7 @@
   (with-dir
     (fn [dir]
       (write-plan dir chain-plan chain-snapshot)
-      (doseq [args [["plan" "--plan" "plan.yaml"]
-                    ["plan" "--plan" "plan.yaml" "--show-config" "--json"]
+      (doseq [args [["plan" "--plan" "plan.yaml" "--show-config" "--json"]
                     ["plan" "--plan" "plan.yaml" "--snapshot" "missing.json"]
                     ["plan" "--plan" "plan.yaml" "--snapshot" (str "snap" (char 0) ".json")]]]
         (testing (pr-str args)
