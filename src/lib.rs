@@ -1,0 +1,15 @@
+//! Flake-input bump cascade DAG orchestrator across Nix repositories.
+
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod flake_ref;
+pub mod journal;
+pub mod lock;
+pub mod orchestrator;
+pub mod plan;
+pub mod plan_files;
+pub mod state_folder;
+pub mod step_states;
+pub mod steps;
+pub mod template;

@@ -2,9 +2,10 @@
 
 A flake-input bump cascade across repositories, run from a declared plan and supervised by an agent.
 
-The repository is to hold a babashka program that updates the flake inputs that are behind in each repository a plan names, leaves first, one pull request a step, and records each step in an append-only journal, so a coding agent can fix a failed step and run it again.
-The program merges nothing itself: it hands the opened pull requests to a merge command the plan names.
-[AGENTS.md](AGENTS.md) holds the design.
+`nix-flake-bump-cascade` is a compiled Rust CLI packaged with `crane` and `flake-parts`.
+It derives the Nix flake lock dependency graph across repositories, detects outdated direct inputs and unreachable transitive nodes, schedules leaves-first waves, and records each step in an append-only JSONL journal so a coding agent can fix a failed step and resume.
+Pull request creation and commit-mirrored body syncing delegate to `git-marshal sync`, and wave merging delegates to `git-merge-train` (or any configured merge command).
+[AGENTS.md](AGENTS.md) holds the design and module layout.
 
 ## License
 

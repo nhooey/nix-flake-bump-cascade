@@ -1,0 +1,36 @@
+[package]
+name = "nix-flake-bump-cascade"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/nhooey/nix-flake-bump-cascade"
+description = "Flake-input bump cascade DAG orchestrator across Nix repositories"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+wildcard_enum_match_arm = "deny"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = [
+  "std",
+  "derive",
+  "help",
+  "usage",
+  "error-context",
+] }
+jiff = { version = "0.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+thiserror = "2"
+url = "2"
+yaml-rust2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

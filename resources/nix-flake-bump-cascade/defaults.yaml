@@ -140,8 +140,8 @@ limits:
 merge:
   # The command as a list of arguments, over {list}, the merge list's path,
   # and {report}, the path of the report the command writes.
-  # null: `run --merge` is a usage error.
-  command: null
+  # null: disable wave merging (`run --merge` is a usage error).
+  command: [git-merge-train, --from, "{list}", --report, "{report}"]
   # The command's working directory, relative to the plan file's folder or
   # starting with "~/".
   cwd: .
