@@ -3,11 +3,16 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
     flake-parts = {
       url = "github:hercules-ci/flake-parts";
       inputs.nixpkgs-lib.follows = "nixpkgs";
     };
+
     systems.url = "github:nix-systems/default";
+
+    crane.url = "github:ipetkov/crane";
+
     treefmt-nix = {
       url = "github:numtide/treefmt-nix";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -15,53 +20,123 @@
   };
 
   outputs =
-    { flake-parts, ... }@inputs:
+    inputs@{
+      flake-parts,
+      systems,
+      ...
+    }:
     flake-parts.lib.mkFlake { inherit inputs; } {
-      systems = import inputs.systems;
+      systems = import systems;
+
       imports = [ inputs.treefmt-nix.flakeModule ];
 
       perSystem =
-        { config, pkgs, ... }:
         {
-          devShells.default = pkgs.mkShell {
-            name = "nix-flake-bump-cascade-devshell";
-            packages = [
-              pkgs.babashka
-              pkgs.gh
-              pkgs.git
-              pkgs.jq
-              pkgs.nixfmt
-              config.treefmt.build.wrapper
-            ];
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          craneLib = inputs.crane.mkLib pkgs;
+          crateVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+
+          # Include `resources/` and `test/resources/` alongside Cargo sources so
+          # `include_str!` and offline integration tests have their fixtures.
+          src = lib.cleanSourceWith {
+            src = ./.;
+            filter =
+              path: type:
+              (craneLib.filterCargoSources path type)
+              || (builtins.match ".*/resources/.*" path != null)
+              || (builtins.match ".*/resources$" path != null)
+              || (builtins.match ".*/test/resources/.*" path != null)
+              || (builtins.match ".*/test/resources$" path != null)
+              || (builtins.match ".*/test$" path != null);
           };
 
-          # `nix/run-tests.sh` runs `bb test`, every test namespace under
-          # `test/`, with no network, in a writable copy of `src`; git and
-          # jq serve the test harness's bare repositories and stubs, and
-          # Nix, without a daemon, its store under `$TMPDIR`, locks the
-          # harness's flakes.
-          checks.tests = pkgs.runCommand "nix-flake-bump-cascade-tests" {
-            src = ./.;
-            nativeBuildInputs = [
-              pkgs.babashka
-              pkgs.git
-              pkgs.jq
-              (pkgs.lib.getBin pkgs.nix)
-            ];
-          } (builtins.readFile ./nix/run-tests.sh);
+          commonArgs = {
+            pname = "nix-flake-bump-cascade";
+            version = crateVersion;
+            inherit src;
+            strictDeps = true;
+          };
 
-          # `nix fmt` formats the tree, and `nix flake check` fails on an
-          # unformatted file through treefmt-nix's `checks.treefmt`.
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+          package = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              doCheck = false;
+              meta = {
+                description = "Flake-input bump cascade DAG orchestrator across Nix repositories";
+                license = lib.licenses.mit;
+                mainProgram = "nix-flake-bump-cascade";
+              };
+            }
+          );
+        in
+        {
+          packages = {
+            nix-flake-bump-cascade = package;
+            default = package;
+          };
+
+          checks = {
+            package = config.packages.default;
+
+            package-runs = pkgs.testers.testVersion {
+              package = config.packages.default;
+              version = crateVersion;
+            };
+
+            crate-tests = craneLib.cargoTest (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                nativeCheckInputs = [
+                  pkgs.git
+                  (pkgs.lib.getBin pkgs.nix)
+                ];
+              }
+            );
+
+            crate-clippy = craneLib.cargoClippy (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+              }
+            );
+          };
+
           treefmt = {
             projectRootFile = "flake.nix";
-            programs.nixfmt.enable = true;
-            programs.prettier.enable = true;
-            # The tests' fixtures are compared byte for byte, and some
-            # are malformed on purpose.
+            programs = {
+              nixfmt.enable = true;
+              rustfmt.enable = true;
+              prettier.enable = true;
+            };
+            # Test fixtures are compared byte for byte, and some are malformed
+            # on purpose.
             settings.global.excludes = [
               ".agents/**"
               ".claude/**"
               "test/resources/**"
+            ];
+          };
+
+          devShells.default = pkgs.mkShell {
+            name = "nix-flake-bump-cascade-devshell";
+            packages = [
+              pkgs.cargo
+              pkgs.clippy
+              pkgs.git
+              pkgs.nixfmt
+              pkgs.rustc
+              pkgs.rustfmt
+              config.treefmt.build.wrapper
             ];
           };
         };

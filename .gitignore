@@ -2,6 +2,7 @@
 /result
 /result-*
 /.direnv/
+/target/
 
 # Project-scope skill installs, symlinks into the Nix store, not source.
 /.agents/skills/

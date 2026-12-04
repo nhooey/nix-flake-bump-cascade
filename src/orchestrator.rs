@@ -1,0 +1,744 @@
+//! Thin effectful shell that executes cascade steps, delegates PR creation and
+//! commit-mirrored body syncing to `git-marshal sync`, and delegates wave
+//! merging to `git-merge-train` (or the configured `merge.command`).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use crate::journal;
+use crate::plan::EffectivePlan;
+use crate::state_folder::{self, RunFiles};
+use crate::step_states::{self, FoldStep, RunIdentity, StepState};
+use crate::steps::{self, Derivation, Step};
+use crate::template;
+
+/// Result parsed from a `git-marshal sync` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSyncResult {
+    pub pr: i64,
+    pub url: String,
+    pub output: String,
+}
+
+/// Result of running a cascade wave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Converts derived steps into `FoldStep` descriptors for `step_states`.
+pub fn fold_steps(derivation: &Derivation) -> Vec<FoldStep> {
+    derivation
+        .steps
+        .iter()
+        .map(|s| FoldStep {
+            id: s.id.clone(),
+            needs: s.needs.clone(),
+            repository: s.repository.clone(),
+            branch: s.branch.clone(),
+            targets: s.targets.clone(),
+        })
+        .collect()
+}
+
+/// Builds a `snapshot` journal event from a `Derivation`.
+pub fn snapshot_event(derivation: &Derivation) -> Value {
+    let steps_json: Vec<Value> = derivation
+        .steps
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "repository": s.repository,
+                "branch": s.branch,
+                "targets": s.targets,
+            })
+        })
+        .collect();
+    json!({
+        "event": "snapshot",
+        "steps": steps_json,
+    })
+}
+
+/// Extracts a pull request number and URL from `git-marshal sync` output.
+pub fn parse_pr_sync_output(output: &str) -> Option<PrSyncResult> {
+    let url = output
+        .split_whitespace()
+        .find(|tok| tok.starts_with("https://") && tok.contains("/pull/"))
+        .map(|tok| tok.trim_end_matches(['.', ',', ';', ')']).to_owned())?;
+    let pr = url.rsplit("/pull/").next()?.parse::<i64>().ok()?;
+    Some(PrSyncResult {
+        pr,
+        url,
+        output: output.trim().to_owned(),
+    })
+}
+
+/// Delegates pull request creation and commit-mirrored body syncing to
+/// `git-marshal sync`.
+pub fn run_git_marshal_sync(
+    worktree: &Path,
+    repo: &str,
+    base: &str,
+    head: &str,
+    marshal_bin: &str,
+) -> Result<PrSyncResult, String> {
+    let output = Command::new(marshal_bin)
+        .args(["sync", "--repo", repo, "--base", base, "--head", head])
+        .current_dir(worktree)
+        .output()
+        .map_err(|e| format!("failed to run {marshal_bin} sync: {e}"))?;
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "{marshal_bin} sync exited {}: {}",
+            output.status,
+            combined.trim()
+        ));
+    }
+    parse_pr_sync_output(&combined).ok_or_else(|| {
+        format!(
+            "{marshal_bin} sync succeeded but printed no pull request URL: {}",
+            combined.trim()
+        )
+    })
+}
+
+/// Writes `merge-list.txt` with one `owner/repo#N` entry per line.
+pub fn write_merge_list(path: &Path, entries: &[(String, i64)]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let body: String = entries
+        .iter()
+        .map(|(repo, pr)| format!("{repo}#{pr}\n"))
+        .collect();
+    fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
+}
+
+/// Renders and executes the plan's configured merge command (defaulting to
+/// `git-merge-train`).
+pub fn run_merge_command(
+    plan: &EffectivePlan,
+    merge_list: &Path,
+    report: &Path,
+) -> Result<String, String> {
+    let Some(cmd_templates) = plan.merge_command() else {
+        return Err(
+            "merge.command is null; configure merge.command in the plan to run --merge".to_owned(),
+        );
+    };
+    let values = BTreeMap::from([
+        ("list".to_owned(), merge_list.to_string_lossy().into_owned()),
+        ("report".to_owned(), report.to_string_lossy().into_owned()),
+    ]);
+    let rendered: Vec<String> = cmd_templates
+        .iter()
+        .map(|arg| {
+            let segs = template::parse(arg).unwrap_or_default();
+            template::render(&segs, &values)
+        })
+        .collect();
+    let Some((program, args)) = rendered.split_first() else {
+        return Err("merge.command must list at least one argument".to_owned());
+    };
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(plan.merge_cwd())
+        .output()
+        .map_err(|e| format!("failed to run merge command {program}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(format!(
+            "merge command {program} exited {}: {}{}",
+            output.status, stdout, stderr
+        ));
+    }
+    Ok(stdout)
+}
+
+fn write_phase_log(files: &RunFiles, step_id: &str, phase: &str, text: &str) -> PathBuf {
+    let log = state_folder::log_path(&files.dir, step_id, phase);
+    if let Some(parent) = log.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&log, text);
+    log
+}
+
+fn render_commit_message(plan: &EffectivePlan, step: &Step) -> String {
+    let subject_segs = template::parse(plan.subject_template()).unwrap_or_default();
+    let subject = template::render(
+        &subject_segs,
+        &BTreeMap::from([("inputs".to_owned(), step.inputs.join(", "))]),
+    );
+    let body_segs = template::parse(plan.body_template()).unwrap_or_default();
+    let body_lines: Vec<String> = step
+        .flakes
+        .iter()
+        .flat_map(|sf| {
+            sf.inputs.iter().map(|i| {
+                let old = i.locked.as_deref().unwrap_or("unknown");
+                let new = i.tip.as_deref().unwrap_or("latest");
+                let compare = format!("https://github.com/{}/compare/{old}...{new}", i.repository);
+                template::render(
+                    &body_segs,
+                    &BTreeMap::from([
+                        ("input".to_owned(), i.name.clone()),
+                        ("old".to_owned(), old.to_owned()),
+                        ("new".to_owned(), new.to_owned()),
+                        ("compare".to_owned(), compare),
+                    ]),
+                )
+            })
+        })
+        .collect();
+    if body_lines.is_empty() {
+        subject
+    } else {
+        format!("{subject}\n\n{}", body_lines.join("\n"))
+    }
+}
+
+fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        Err(format!(
+            "{program} {} exited {}:\n{combined}",
+            args.join(" "),
+            output.status
+        ))
+    }
+}
+
+fn step_worktree_path(checkout: &Path, plan_name: &str, step_number: usize) -> PathBuf {
+    let parent = checkout.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = checkout
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    parent
+        .join(format!("{base_name}.worktrees"))
+        .join(format!("{plan_name}-step-{step_number}"))
+}
+
+fn record_phase_started(
+    files: &RunFiles,
+    step_id: &str,
+    phase: &str,
+    me: &RunIdentity,
+    worktree: Option<&Path>,
+) {
+    let mut ev = json!({
+        "event": "phase",
+        "step": step_id,
+        "phase": phase,
+        "status": "started",
+        "pid": me.pid,
+        "process-start": me.process_start,
+    });
+    if let (Some(wt), Some(obj)) = (worktree, ev.as_object_mut()) {
+        obj.insert(
+            "worktree".to_owned(),
+            Value::String(wt.to_string_lossy().into_owned()),
+        );
+    }
+    let _ = journal::append(&files.journal, &ev);
+}
+
+fn record_phase_done(
+    files: &RunFiles,
+    step_id: &str,
+    phase: &str,
+    commit: Option<&str>,
+    log: Option<&Path>,
+) {
+    let mut ev = json!({
+        "event": "phase",
+        "step": step_id,
+        "phase": phase,
+        "status": "done",
+    });
+    if let Some(obj) = ev.as_object_mut() {
+        if let Some(c) = commit {
+            obj.insert("commit".to_owned(), Value::String(c.to_owned()));
+        }
+        if let Some(l) = log {
+            obj.insert(
+                "log".to_owned(),
+                Value::String(l.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    let _ = journal::append(&files.journal, &ev);
+}
+
+fn record_failed(
+    files: &RunFiles,
+    step_id: &str,
+    kind: &str,
+    phase: &str,
+    reason: &str,
+    log: &Path,
+) {
+    let _ = journal::append(
+        &files.journal,
+        &json!({
+            "event": "failed",
+            "step": step_id,
+            "kind": kind,
+            "phase": phase,
+            "reason": reason,
+            "log": log.to_string_lossy(),
+        }),
+    );
+}
+
+/// Executes one ready step through worktree creation, `nix flake update`,
+/// slot-bounded check, commit, push, and `git-marshal sync`.
+pub fn execute_step(
+    plan: &EffectivePlan,
+    files: &RunFiles,
+    checks_root: &Path,
+    step: &Step,
+    me: &RunIdentity,
+    marshal_bin: &str,
+) -> Result<PrSyncResult, String> {
+    let manifest = plan.manifest();
+    let Some(repo_entry) = manifest
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&step.repository))
+        .map(|(_, v)| v)
+    else {
+        return Err(format!("repository {} not in manifest", step.repository));
+    };
+
+    let checkout = PathBuf::from(&repo_entry.checkout);
+    let worktree = step_worktree_path(&checkout, plan.name(), step.number);
+
+    // 1. worktree phase
+    record_phase_started(files, &step.id, "worktree", me, Some(&worktree));
+    if !worktree.exists() {
+        let _ = run_cmd_capture(
+            "git",
+            &["fetch", "origin", &repo_entry.default_branch],
+            &checkout,
+        );
+        let wt_str = worktree.to_string_lossy().into_owned();
+        let base_ref = format!("origin/{}", repo_entry.default_branch);
+        if let Err(err) = run_cmd_capture(
+            "git",
+            &["worktree", "add", "-B", &step.branch, &wt_str, &base_ref],
+            &checkout,
+        ) {
+            let log = write_phase_log(files, &step.id, "worktree", &err);
+            record_failed(files, &step.id, "conflict", "worktree", &err, &log);
+            return Err(err);
+        }
+    }
+    record_phase_done(files, &step.id, "worktree", None, None);
+
+    // 2. update phase
+    record_phase_started(files, &step.id, "update", me, Some(&worktree));
+    let mut update_output = String::new();
+    for sf in &step.flakes {
+        let flake_dir = if sf.dir == "." {
+            worktree.clone()
+        } else {
+            worktree.join(&sf.dir)
+        };
+        let mut args: Vec<&str> = vec!["flake", "update", "--refresh"];
+        for inp in &sf.inputs {
+            args.push(&inp.name);
+        }
+        match run_cmd_capture("nix", &args, &flake_dir) {
+            Ok(out) => update_output.push_str(&out),
+            Err(err) => {
+                let log = write_phase_log(files, &step.id, "update", &err);
+                record_failed(files, &step.id, "update", "update", &err, &log);
+                return Err(err);
+            }
+        }
+    }
+    let update_log = write_phase_log(files, &step.id, "update", &update_output);
+    record_phase_done(files, &step.id, "update", None, Some(&update_log));
+
+    // 3. check phase (bounded by state root's check slots)
+    record_phase_started(files, &step.id, "check", me, Some(&worktree));
+    let check_cmd = plan.check_command(&step.repository);
+    let check_res =
+        state_folder::with_check_slot(checks_root, state_folder::MACHINE_CHECKS, |_| {
+            let mut combined = String::new();
+            for sf in &step.flakes {
+                let flake_dir = if sf.dir == "." {
+                    worktree.clone()
+                } else {
+                    worktree.join(&sf.dir)
+                };
+                let out = run_cmd_capture("bash", &["-c", &check_cmd], &flake_dir)?;
+                combined.push_str(&out);
+            }
+            Ok::<String, String>(combined)
+        })
+        .map_err(|e| e.to_string())?;
+
+    match check_res {
+        None => {
+            let msg = "no check slot available".to_owned();
+            let log = write_phase_log(files, &step.id, "check", &msg);
+            record_failed(files, &step.id, "check", "check", &msg, &log);
+            return Err(msg);
+        }
+        Some(Err(err)) => {
+            let log = write_phase_log(files, &step.id, "check", &err);
+            record_failed(files, &step.id, "check", "check", &err, &log);
+            return Err(err);
+        }
+        Some(Ok(out)) => {
+            let check_log = write_phase_log(files, &step.id, "check", &out);
+            record_phase_done(files, &step.id, "check", None, Some(&check_log));
+        }
+    }
+
+    // 4. commit phase
+    record_phase_started(files, &step.id, "commit", me, Some(&worktree));
+    let lock_paths: Vec<String> = step
+        .flakes
+        .iter()
+        .map(|sf| {
+            if sf.dir == "." {
+                "flake.lock".to_owned()
+            } else {
+                format!("{}/flake.lock", sf.dir)
+            }
+        })
+        .collect();
+    let mut add_args: Vec<&str> = vec!["add", "--"];
+    for p in &lock_paths {
+        add_args.push(p.as_str());
+    }
+    if let Err(err) = run_cmd_capture("git", &add_args, &worktree) {
+        let log = write_phase_log(files, &step.id, "commit", &err);
+        record_failed(files, &step.id, "update", "commit", &err, &log);
+        return Err(err);
+    }
+    let commit_msg = render_commit_message(plan, step);
+    if let Err(err) = run_cmd_capture("git", &["commit", "-m", &commit_msg], &worktree) {
+        let log = write_phase_log(files, &step.id, "commit", &err);
+        record_failed(files, &step.id, "update", "commit", &err, &log);
+        return Err(err);
+    }
+    let commit_sha = run_cmd_capture("git", &["rev-parse", "HEAD"], &worktree)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    record_phase_done(files, &step.id, "commit", Some(&commit_sha), None);
+
+    // 5. push phase
+    record_phase_started(files, &step.id, "push", me, Some(&worktree));
+    if let Err(err) = run_cmd_capture("git", &["push", "origin", &step.branch], &worktree) {
+        let log = write_phase_log(files, &step.id, "push", &err);
+        record_failed(files, &step.id, "push", "push", &err, &log);
+        return Err(err);
+    }
+    record_phase_done(files, &step.id, "push", Some(&commit_sha), None);
+
+    // 6. pr phase (delegated to `git-marshal sync`)
+    record_phase_started(files, &step.id, "pr", me, Some(&worktree));
+    match run_git_marshal_sync(
+        &worktree,
+        &step.repository,
+        &repo_entry.default_branch,
+        &step.branch,
+        marshal_bin,
+    ) {
+        Ok(pr_res) => {
+            let pr_log = write_phase_log(files, &step.id, "pr", &pr_res.output);
+            record_phase_done(files, &step.id, "pr", Some(&commit_sha), Some(&pr_log));
+            let _ = journal::append(
+                &files.journal,
+                &json!({
+                    "event": "opened",
+                    "step": step.id,
+                    "pr": pr_res.pr,
+                    "commit": commit_sha,
+                    "url": pr_res.url,
+                }),
+            );
+            Ok(pr_res)
+        }
+        Err(err) => {
+            let log = write_phase_log(files, &step.id, "pr", &err);
+            record_failed(files, &step.id, "pr", "pr", &err, &log);
+            Err(err)
+        }
+    }
+}
+
+/// Formats one-line status output for every step in a derivation.
+pub fn format_status(
+    derivation: &Derivation,
+    states: &BTreeMap<String, StepState>,
+    live: Option<&state_folder::ProcessDetails>,
+) -> String {
+    let mut out = String::new();
+    if let Some(run) = live {
+        out.push_str(&format!("Run: alive (pid {})\n", run.pid));
+    } else {
+        out.push_str("Run: idle\n");
+    }
+    if derivation.steps.is_empty() {
+        out.push_str("No steps.\n");
+        return out;
+    }
+    for step in &derivation.steps {
+        let st = states.get(&step.id);
+        let label = st.map(|s| s.state.as_str()).unwrap_or("pending");
+        let mut extras = Vec::new();
+        if let Some(s) = st {
+            if let Some(ref kind) = s.kind {
+                extras.push(format!("kind={kind}"));
+            }
+            if let Some(pr) = s.pr {
+                extras.push(format!("pr=#{pr}"));
+            }
+            if let Some(ref wt) = s.worktree {
+                extras.push(format!("worktree={wt}"));
+            }
+            if let Some(ref reason) = s.reason {
+                extras.push(format!("reason={reason}"));
+            }
+        }
+        if extras.is_empty() {
+            out.push_str(&format!("{} ({}): {label}\n", step.id, step.branch));
+        } else {
+            out.push_str(&format!(
+                "{} ({}): {label} [{}]\n",
+                step.id,
+                step.branch,
+                extras.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// Runs the cascade wave executor on a loaded plan and snapshot.
+pub fn run_cascade(
+    plan: &EffectivePlan,
+    plan_file: &str,
+    snapshot: &Value,
+    state_root: &Path,
+    merge: bool,
+    dry_run: bool,
+    marshal_bin: &str,
+) -> RunOutcome {
+    let probs = steps::snapshot_problems(snapshot);
+    if !probs.is_empty() {
+        return RunOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{}\n", probs.join("\n")),
+        };
+    }
+    let derivation = steps::derive_steps(plan, snapshot);
+    if !derivation.errors.is_empty() {
+        return RunOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{}\n", derivation.errors.join("\n")),
+        };
+    }
+    if !derivation.cycles.is_empty() {
+        return RunOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: steps::show_cycles(&derivation.cycles),
+        };
+    }
+
+    if dry_run {
+        return RunOutcome {
+            exit_code: 0,
+            stdout: steps::show(&derivation),
+            stderr: String::new(),
+        };
+    }
+
+    let files = state_folder::run_files(state_root, plan.name());
+    let checks_root = state_folder::checks_dir(state_root);
+    let me = state_folder::run_id();
+
+    let locked = state_folder::with_run_lock(&files, plan_file, "run", || {
+        let mut warnings = Vec::new();
+        let events = match journal::load(&files.journal, |w| warnings.push(w.to_owned())) {
+            Ok(evs) => evs,
+            Err(err) => {
+                return RunOutcome {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{err}\n"),
+                };
+            }
+        };
+
+        let mut all_events = events;
+        let has_snapshot = all_events
+            .iter()
+            .any(|e| e.get("event").and_then(Value::as_str) == Some("snapshot"));
+        if !has_snapshot {
+            let snap_ev = snapshot_event(&derivation);
+            match journal::append(&files.journal, &snap_ev) {
+                Ok(written) => all_events.push(written),
+                Err(err) => {
+                    return RunOutcome {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            }
+        }
+
+        let fsteps = fold_steps(&derivation);
+        let initial_states = match step_states::step_states(&fsteps, &all_events, Some(&me)) {
+            Ok(s) => s,
+            Err(err) => {
+                return RunOutcome {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{err}\n"),
+                };
+            }
+        };
+
+        let mut stdout = String::new();
+        let mut stderr = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", warnings.join("\n"))
+        };
+
+        for step in &derivation.steps {
+            let is_ready = initial_states
+                .get(&step.id)
+                .is_some_and(|st| st.state == "pending" && st.ready == Some(true));
+            if !is_ready {
+                continue;
+            }
+            match execute_step(plan, &files, &checks_root, step, &me, marshal_bin) {
+                Ok(pr_res) => {
+                    stdout.push_str(&format!(
+                        "opened {} -> {} (#{})\n",
+                        step.id, pr_res.url, pr_res.pr
+                    ));
+                }
+                Err(err) => {
+                    stderr.push_str(&format!("step {} failed: {err}\n", step.id));
+                }
+            }
+        }
+
+        // Re-read journal and fold final states
+        let final_events = journal::read_events(&files.journal)
+            .map(|r| r.events)
+            .unwrap_or_default();
+        let final_states =
+            step_states::step_states(&fsteps, &final_events, None).unwrap_or_default();
+
+        // Collect opened PRs whose needs are all merged/skipped for merge-list.txt
+        let merge_entries: Vec<(String, i64)> = derivation
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let st = final_states.get(&step.id)?;
+                if st.state != "opened" {
+                    return None;
+                }
+                let needs_done = step.needs.iter().all(|n| {
+                    final_states
+                        .get(n)
+                        .is_some_and(|ns| matches!(ns.state.as_str(), "merged" | "skipped"))
+                });
+                if needs_done {
+                    Some((step.repository.clone(), st.pr?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if !merge_entries.is_empty() {
+            if let Err(err) = write_merge_list(&files.merge_list, &merge_entries) {
+                return RunOutcome {
+                    exit_code: 1,
+                    stdout,
+                    stderr: format!("{stderr}{err}\n"),
+                };
+            }
+            if merge {
+                match run_merge_command(plan, &files.merge_list, &files.report) {
+                    Ok(out) => stdout.push_str(&out),
+                    Err(err) => {
+                        return RunOutcome {
+                            exit_code: 1,
+                            stdout,
+                            stderr: format!("{stderr}{err}\n"),
+                        };
+                    }
+                }
+            }
+        }
+
+        let any_failed = final_states.values().any(|s| s.state == "failed");
+        let all_done = final_states
+            .values()
+            .all(|s| matches!(s.state.as_str(), "merged" | "skipped"));
+        let exit_code = if any_failed {
+            10
+        } else if all_done {
+            0
+        } else {
+            3
+        };
+
+        RunOutcome {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    });
+
+    match locked {
+        Ok(outcome) => outcome,
+        Err(err) => RunOutcome {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
+        },
+    }
+}
