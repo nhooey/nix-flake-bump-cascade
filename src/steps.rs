@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::convergence::PinMap;
 use crate::lock;
 use crate::plan::{self, EffectivePlan, FlakeDirsConfig, StepBranchInput, YamlValue};
 
@@ -41,6 +42,8 @@ pub struct StepInput {
     pub git_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(rename = "pin-target", skip_serializing_if = "Option::is_none")]
+    pub pin_target: Option<String>,
     #[serde(rename = "non-flake", skip_serializing_if = "Option::is_none")]
     pub non_flake: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,6 +333,7 @@ struct ReadInput {
     dir: String,
     git_ref: Option<String>,
     pinned: bool,
+    pin_target: Option<String>,
     non_flake: bool,
     locked: Option<String>,
     tip: Option<String>,
@@ -341,7 +345,7 @@ struct ReadInput {
 
 impl ReadInput {
     fn fixed_target(&self) -> bool {
-        self.cut || self.git_ref.is_some() || self.pinned
+        self.cut || self.git_ref.is_some() || self.pinned || self.pin_target.is_some()
     }
 }
 
@@ -355,12 +359,38 @@ fn read_input(
     plan: &EffectivePlan,
     snapshot: &Value,
     compares: &CompareIndex,
+    pins: &PinMap,
     repo: &str,
     dir: &str,
     direct: &lock::DirectInput<'_>,
 ) -> Option<ReadInput> {
     let fref = lock::reference(direct.node)?;
-    let edge_repo = plan.edge_repository(&fref.ref_type, &fref.repository)?;
+    let Some(edge_repo) = plan.edge_repository(&fref.ref_type, &fref.repository) else {
+        // External input not in the manifest: check whether it matches a reference pin.
+        let pin = pins.lookup(&fref.repository, fref.git_ref.as_deref())?;
+        let locked = lock::locked_rev(direct.node).map(str::to_owned);
+        let pinned_rev = lock::pinned_rev(direct.node);
+        let non_flake = lock::non_flake(direct.node);
+        let behind = pinned_rev.is_none() && locked.as_deref() != Some(pin.rev.as_str());
+        return Some(ReadInput {
+            key: direct.key.clone(),
+            name: direct.name.clone(),
+            lock_name: direct.name.clone(),
+            repository: fref.repository,
+            renamed_from: None,
+            dir: fref.dir,
+            git_ref: fref.git_ref,
+            pinned: pinned_rev.is_some(),
+            pin_target: Some(pin.rev.clone()),
+            non_flake,
+            locked,
+            tip: Some(pin.rev.clone()),
+            edge: true,
+            cut: false,
+            behind,
+            error: None,
+        });
+    };
 
     let is_self =
         plan.self_inputs_ignore() && same_repo(&edge_repo.repository, repo) && fref.dir == dir;
@@ -464,6 +494,7 @@ fn read_input(
         dir: fref.dir,
         git_ref: other_ref,
         pinned: pinned_rev.is_some(),
+        pin_target: None,
         non_flake,
         locked,
         tip,
@@ -638,6 +669,11 @@ struct FlakeNode {
 /// Derives cascade steps, rounds, cut edges, unreachable nodes, cycles, and
 /// missing-snapshot errors from `plan` and `snapshot`.
 pub fn derive_steps(plan: &EffectivePlan, snapshot: &Value) -> Derivation {
+    derive_steps_with_pins(plan, snapshot, &PinMap::default())
+}
+
+/// Derives cascade steps with optional reference-lock pins for external inputs.
+pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &PinMap) -> Derivation {
     let compares = build_compare_index(snapshot);
     let manifest = plan.manifest();
     let mut repos: Vec<String> = manifest.keys().cloned().collect();
@@ -703,7 +739,7 @@ pub fn derive_steps(plan: &EffectivePlan, snapshot: &Value) -> Derivation {
                 let lock_data = entry?.get("flakes")?.get(&dir)?;
                 let inputs: Vec<ReadInput> = lock::direct_inputs(lock_data)
                     .iter()
-                    .filter_map(|d| read_input(plan, snapshot, compares_ref, repo, &dir, d))
+                    .filter_map(|d| read_input(plan, snapshot, compares_ref, pins, repo, &dir, d))
                     .collect();
                 let edge_keys: BTreeSet<String> = inputs
                     .iter()
@@ -945,7 +981,9 @@ pub fn derive_steps(plan: &EffectivePlan, snapshot: &Value) -> Derivation {
                                         Vec::new()
                                     };
                                     let mut reasons = Vec::new();
-                                    if i.edge && i.behind {
+                                    if i.pin_target.is_some() && i.behind {
+                                        reasons.push("pin".to_owned());
+                                    } else if i.edge && i.behind {
                                         reasons.push("behind".to_owned());
                                     }
                                     if !waits.is_empty() {
@@ -966,6 +1004,7 @@ pub fn derive_steps(plan: &EffectivePlan, snapshot: &Value) -> Derivation {
                                         dir: i.dir.clone(),
                                         git_ref: i.git_ref.clone(),
                                         pinned: i.pinned.then_some(true),
+                                        pin_target: i.pin_target.clone(),
                                         non_flake: i.non_flake.then_some(true),
                                         cut: i.cut.then_some(true),
                                         locked: i.locked.clone(),

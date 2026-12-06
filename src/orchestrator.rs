@@ -9,6 +9,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::convergence::PinMap;
 use crate::journal;
 use crate::plan::EffectivePlan;
 use crate::state_folder::{self, RunFiles};
@@ -372,11 +373,23 @@ pub fn execute_step(
         } else {
             worktree.join(&sf.dir)
         };
-        let mut args: Vec<&str> = vec!["flake", "update", "--refresh"];
+        let mut args: Vec<String> = vec![
+            "flake".to_owned(),
+            "update".to_owned(),
+            "--refresh".to_owned(),
+        ];
         for inp in &sf.inputs {
-            args.push(&inp.name);
+            if let Some(ref rev) = inp.pin_target {
+                args.push("--override-input".to_owned());
+                args.push(inp.name.clone());
+                args.push(PinMap::override_url(&inp.repository, rev, &inp.dir));
+            }
         }
-        match run_cmd_capture("nix", &args, &flake_dir) {
+        for inp in &sf.inputs {
+            args.push(inp.name.clone());
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_cmd_capture("nix", &arg_refs, &flake_dir) {
             Ok(out) => update_output.push_str(&out),
             Err(err) => {
                 let log = write_phase_log(files, &step.id, "update", &err);
@@ -557,6 +570,30 @@ pub fn run_cascade(
     dry_run: bool,
     marshal_bin: &str,
 ) -> RunOutcome {
+    run_cascade_with_pins(
+        plan,
+        plan_file,
+        snapshot,
+        &PinMap::default(),
+        state_root,
+        merge,
+        dry_run,
+        marshal_bin,
+    )
+}
+
+/// Runs the cascade wave executor with optional reference-lock pins for external inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cascade_with_pins(
+    plan: &EffectivePlan,
+    plan_file: &str,
+    snapshot: &Value,
+    pins: &PinMap,
+    state_root: &Path,
+    merge: bool,
+    dry_run: bool,
+    marshal_bin: &str,
+) -> RunOutcome {
     let probs = steps::snapshot_problems(snapshot);
     if !probs.is_empty() {
         return RunOutcome {
@@ -565,7 +602,7 @@ pub fn run_cascade(
             stderr: format!("{}\n", probs.join("\n")),
         };
     }
-    let derivation = steps::derive_steps(plan, snapshot);
+    let derivation = steps::derive_steps_with_pins(plan, snapshot, pins);
     if !derivation.errors.is_empty() {
         return RunOutcome {
             exit_code: 1,

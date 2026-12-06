@@ -7,6 +7,7 @@ use std::path::Path;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
+use crate::convergence::{self, AuditReport, PinMap};
 use crate::journal;
 use crate::orchestrator;
 use crate::plan::{self, StepBranchInput};
@@ -57,6 +58,14 @@ enum Command {
         /// Print the shipped defaults file.
         #[arg(long)]
         show_defaults: bool,
+
+        /// Path to a reference `flake.lock` whose revisions pin shared external inputs.
+        #[arg(long)]
+        pin_from: Option<String>,
+
+        /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
+        #[arg(long = "pin")]
+        pins: Vec<String>,
     },
 
     /// Advance ready cascade steps and optionally invoke the wave merge command.
@@ -76,6 +85,14 @@ enum Command {
         /// Preview derived steps without touching worktrees, journal, or pull requests.
         #[arg(long)]
         dry_run: bool,
+
+        /// Path to a reference `flake.lock` whose revisions pin shared external inputs.
+        #[arg(long)]
+        pin_from: Option<String>,
+
+        /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
+        #[arg(long = "pin")]
+        pins: Vec<String>,
     },
 
     /// Show each step's state from the run journal.
@@ -130,7 +147,65 @@ enum Command {
         /// Print verification result as JSON.
         #[arg(long)]
         json: bool,
+
+        /// Path to a reference `flake.lock` whose revisions pin shared external inputs.
+        #[arg(long)]
+        pin_from: Option<String>,
+
+        /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
+        #[arg(long = "pin")]
+        pins: Vec<String>,
     },
+
+    /// Audit `flake.lock` files for intra-lock duplicates (`follows` gaps) and
+    /// cross-repository drift against a reference `flake.lock` or `--pin` flags.
+    Audit {
+        /// Path to the YAML plan file whose manifest checkouts will be scanned.
+        #[arg(long)]
+        plan: Option<String>,
+
+        /// Explicit `flake.lock` file path(s) to audit (repeatable).
+        #[arg(long = "lock")]
+        locks: Vec<String>,
+
+        /// Path to a reference `flake.lock` whose revisions define the convergence baseline.
+        #[arg(long)]
+        pin_from: Option<String>,
+
+        /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
+        #[arg(long = "pin")]
+        pins: Vec<String>,
+
+        /// Print the audit report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn load_pin_map(
+    cwd: &str,
+    home: &str,
+    pin_from: Option<&str>,
+    overrides: &[String],
+) -> Result<PinMap, String> {
+    let mut map = PinMap::default();
+    if let Some(ref_path) = pin_from {
+        let Some(abs) = plan::absolute_path(cwd, home, ref_path) else {
+            return Err(format!("pin-from: \"{ref_path}\" isn't a path"));
+        };
+        let p = Path::new(&abs);
+        if !p.is_file() {
+            return Err(format!("pin-from: {abs}: no such file"));
+        }
+        let lock_val = convergence::read_lock_file(p)?;
+        let from_lock = PinMap::from_lock(&lock_val)?;
+        map.extend_from(from_lock);
+    }
+    for spec in overrides {
+        let pin = PinMap::parse_override(spec)?;
+        map.insert(pin);
+    }
+    Ok(map)
 }
 
 fn read_snapshot(cwd: &str, home: &str, path: &str) -> Result<Value, String> {
@@ -217,6 +292,8 @@ pub fn run_with_context(
             json: as_json,
             show_config,
             show_defaults,
+            pin_from,
+            pins: pin_specs,
         } => {
             if show_defaults {
                 return CliOutput {
@@ -286,7 +363,17 @@ pub fn run_with_context(
                     stderr: format!("{}\n", probs.join("\n")),
                 };
             }
-            let derivation = steps::derive_steps(&effective, &snap);
+            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
+                Ok(m) => m,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            };
+            let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
             if !derivation.errors.is_empty() {
                 return CliOutput {
                     exit_code: 1,
@@ -329,6 +416,8 @@ pub fn run_with_context(
             snapshot,
             merge,
             dry_run,
+            pin_from,
+            pins: pin_specs,
         } => {
             let effective = match plan_files::load_plan(cwd, home, &plan_file) {
                 Ok(p) => p,
@@ -350,10 +439,21 @@ pub fn run_with_context(
                     };
                 }
             };
-            let outcome = orchestrator::run_cascade(
+            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
+                Ok(m) => m,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            };
+            let outcome = orchestrator::run_cascade_with_pins(
                 &effective,
                 &plan_file,
                 &snap,
+                &pin_map,
                 &state_root,
                 merge,
                 dry_run,
@@ -519,6 +619,8 @@ pub fn run_with_context(
             plan: plan_file,
             snapshot,
             json: as_json,
+            pin_from,
+            pins: pin_specs,
         } => {
             let effective = match plan_files::load_plan(cwd, home, &plan_file) {
                 Ok(p) => p,
@@ -540,6 +642,16 @@ pub fn run_with_context(
                     };
                 }
             };
+            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
+                Ok(m) => m,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            };
             let probs = steps::snapshot_problems(&snap);
             if !probs.is_empty() {
                 return CliOutput {
@@ -548,7 +660,7 @@ pub fn run_with_context(
                     stderr: format!("{}\n", probs.join("\n")),
                 };
             }
-            let derivation = steps::derive_steps(&effective, &snap);
+            let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
             if !derivation.errors.is_empty() {
                 return CliOutput {
                     exit_code: 1,
@@ -592,6 +704,153 @@ pub fn run_with_context(
                     stdout: out,
                     stderr: String::new(),
                 }
+            }
+        }
+        Command::Audit {
+            plan: plan_file,
+            locks,
+            pin_from,
+            pins: pin_specs,
+            json: as_json,
+        } => {
+            if plan_file.is_none() && locks.is_empty() {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr:
+                        "nix-flake-bump-cascade: audit needs --plan <file> and/or --lock <file>\n"
+                            .to_owned(),
+                };
+            }
+            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
+                Ok(m) => m,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{err}\n"),
+                    };
+                }
+            };
+            let mut report = AuditReport::default();
+            if let Some(ref pf) = plan_file {
+                let effective = match plan_files::load_plan(cwd, home, pf) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
+                let manifest = effective.manifest();
+                let mut repos: Vec<(&String, &plan::RepoEntry)> = manifest.iter().collect();
+                repos.sort_by_key(|a| a.0.to_ascii_lowercase());
+                for (repo_name, entry) in repos {
+                    let checkout = Path::new(&entry.checkout);
+                    if !checkout.is_dir() {
+                        return CliOutput {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: format!(
+                                "audit: checkout for {repo_name} does not exist: {}\n",
+                                entry.checkout
+                            ),
+                        };
+                    }
+                    let skipped: std::collections::BTreeSet<String> =
+                        effective.skipped_flakes(repo_name).into_iter().collect();
+                    let dirs = match effective.flake_directories(repo_name) {
+                        plan::FlakeDirsConfig::Discover => {
+                            match convergence::discover_lock_dirs(checkout) {
+                                Ok(found) => {
+                                    found.into_iter().filter(|d| !skipped.contains(d)).collect()
+                                }
+                                Err(err) => {
+                                    return CliOutput {
+                                        exit_code: 1,
+                                        stdout: String::new(),
+                                        stderr: format!("audit: {repo_name}: {err}\n"),
+                                    };
+                                }
+                            }
+                        }
+                        plan::FlakeDirsConfig::Explicit(listed) => listed,
+                    };
+                    for dir in dirs {
+                        let lock_path = if dir == "." {
+                            checkout.join("flake.lock")
+                        } else {
+                            checkout.join(&dir).join("flake.lock")
+                        };
+                        let lock_val = match convergence::read_lock_file(&lock_path) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                return CliOutput {
+                                    exit_code: 1,
+                                    stdout: String::new(),
+                                    stderr: format!("audit: {err}\n"),
+                                };
+                            }
+                        };
+                        if let Err(err) = convergence::audit_lock(
+                            repo_name,
+                            &dir,
+                            &lock_val,
+                            &pin_map,
+                            &mut report,
+                        ) {
+                            return CliOutput {
+                                exit_code: 1,
+                                stdout: String::new(),
+                                stderr: format!("audit: {err}\n"),
+                            };
+                        }
+                    }
+                }
+            }
+            for lock_arg in &locks {
+                let Some(abs) = plan::absolute_path(cwd, home, lock_arg) else {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("audit: \"{lock_arg}\" isn't a path\n"),
+                    };
+                };
+                let p = Path::new(&abs);
+                let lock_val = match convergence::read_lock_file(p) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return CliOutput {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: format!("audit: {err}\n"),
+                        };
+                    }
+                };
+                if let Err(err) =
+                    convergence::audit_lock(lock_arg, ".", &lock_val, &pin_map, &mut report)
+                {
+                    return CliOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("audit: {err}\n"),
+                    };
+                }
+            }
+            let out = if as_json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+                )
+            } else {
+                report.format_human()
+            };
+            CliOutput {
+                exit_code: if report.is_clean() { 0 } else { 1 },
+                stdout: out,
+                stderr: String::new(),
             }
         }
     }
