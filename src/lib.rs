@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+pub mod convergence;
 pub mod flake_ref;
 pub mod journal;
 pub mod lock;
