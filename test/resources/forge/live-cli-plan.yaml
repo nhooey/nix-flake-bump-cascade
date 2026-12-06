@@ -1,0 +1,8 @@
+name: live-cli
+repositories:
+  octo/leaf:
+    checkout: __LEAF_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main

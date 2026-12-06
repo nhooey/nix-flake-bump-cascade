@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod convergence;
 pub mod flake_ref;
+pub mod forge;
 pub mod journal;
 pub mod lock;
 pub mod orchestrator;
