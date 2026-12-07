@@ -91,9 +91,26 @@ pub fn run_git_marshal_sync(
     head: &str,
     marshal_bin: &str,
 ) -> Result<PrSyncResult, String> {
-    let output = Command::new(marshal_bin)
-        .args(["sync", "--repo", repo, "--base", base, "--head", head])
-        .current_dir(worktree)
+    run_git_marshal_sync_with_env(worktree, repo, base, head, marshal_bin, &BTreeMap::new())
+}
+
+/// Delegates pull request creation and commit-mirrored body syncing to
+/// `git-marshal sync`, forwarding `child_env` when non-empty.
+pub fn run_git_marshal_sync_with_env(
+    worktree: &Path,
+    repo: &str,
+    base: &str,
+    head: &str,
+    marshal_bin: &str,
+    child_env: &BTreeMap<String, String>,
+) -> Result<PrSyncResult, String> {
+    let mut cmd = Command::new(marshal_bin);
+    cmd.args(["sync", "--repo", repo, "--base", base, "--head", head])
+        .current_dir(worktree);
+    if !child_env.is_empty() {
+        cmd.envs(child_env);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run {marshal_bin} sync: {e}"))?;
 
@@ -216,9 +233,21 @@ fn render_commit_message(plan: &EffectivePlan, step: &Step) -> String {
 }
 
 fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path) -> Result<String, String> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
+    run_cmd_capture_with_env(program, args, cwd, &BTreeMap::new())
+}
+
+fn run_cmd_capture_with_env(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    child_env: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd);
+    if !child_env.is_empty() {
+        cmd.envs(child_env);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
     let combined = format!(
@@ -330,6 +359,28 @@ pub fn execute_step(
     me: &RunIdentity,
     marshal_bin: &str,
 ) -> Result<PrSyncResult, String> {
+    execute_step_with_env(
+        plan,
+        files,
+        checks_root,
+        step,
+        me,
+        marshal_bin,
+        &BTreeMap::new(),
+    )
+}
+
+/// Executes one ready step, forwarding `child_env` (such as `GITHUB_TOKEN` and
+/// `NIX_CONFIG`) to `nix flake update`, the check command, and `git-marshal sync`.
+pub fn execute_step_with_env(
+    plan: &EffectivePlan,
+    files: &RunFiles,
+    checks_root: &Path,
+    step: &Step,
+    me: &RunIdentity,
+    marshal_bin: &str,
+    child_env: &BTreeMap<String, String>,
+) -> Result<PrSyncResult, String> {
     let manifest = plan.manifest();
     let Some(repo_entry) = manifest
         .iter()
@@ -389,7 +440,7 @@ pub fn execute_step(
             args.push(inp.name.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run_cmd_capture("nix", &arg_refs, &flake_dir) {
+        match run_cmd_capture_with_env("nix", &arg_refs, &flake_dir, child_env) {
             Ok(out) => update_output.push_str(&out),
             Err(err) => {
                 let log = write_phase_log(files, &step.id, "update", &err);
@@ -413,7 +464,8 @@ pub fn execute_step(
                 } else {
                     worktree.join(&sf.dir)
                 };
-                let out = run_cmd_capture("bash", &["-c", &check_cmd], &flake_dir)?;
+                let out =
+                    run_cmd_capture_with_env("bash", &["-c", &check_cmd], &flake_dir, child_env)?;
                 combined.push_str(&out);
             }
             Ok::<String, String>(combined)
@@ -482,12 +534,13 @@ pub fn execute_step(
 
     // 6. pr phase (delegated to `git-marshal sync`)
     record_phase_started(files, &step.id, "pr", me, Some(&worktree));
-    match run_git_marshal_sync(
+    match run_git_marshal_sync_with_env(
         &worktree,
         &step.repository,
         &repo_entry.default_branch,
         &step.branch,
         marshal_bin,
+        child_env,
     ) {
         Ok(pr_res) => {
             let pr_log = write_phase_log(files, &step.id, "pr", &pr_res.output);
@@ -594,6 +647,33 @@ pub fn run_cascade_with_pins(
     dry_run: bool,
     marshal_bin: &str,
 ) -> RunOutcome {
+    run_cascade_with_env(
+        plan,
+        plan_file,
+        snapshot,
+        pins,
+        state_root,
+        merge,
+        dry_run,
+        marshal_bin,
+        &BTreeMap::new(),
+    )
+}
+
+/// Runs the cascade wave executor with optional reference-lock pins and child
+/// environment overrides (such as `GITHUB_TOKEN` and `NIX_CONFIG`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_cascade_with_env(
+    plan: &EffectivePlan,
+    plan_file: &str,
+    snapshot: &Value,
+    pins: &PinMap,
+    state_root: &Path,
+    merge: bool,
+    dry_run: bool,
+    marshal_bin: &str,
+    child_env: &BTreeMap<String, String>,
+) -> RunOutcome {
     let probs = steps::snapshot_problems(snapshot);
     if !probs.is_empty() {
         return RunOutcome {
@@ -687,7 +767,15 @@ pub fn run_cascade_with_pins(
             if !is_ready {
                 continue;
             }
-            match execute_step(plan, &files, &checks_root, step, &me, marshal_bin) {
+            match execute_step_with_env(
+                plan,
+                &files,
+                &checks_root,
+                step,
+                &me,
+                marshal_bin,
+                child_env,
+            ) {
                 Ok(pr_res) => {
                     stdout.push_str(&format!(
                         "opened {} -> {} (#{})\n",

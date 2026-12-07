@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
+use crate::auth::{self, AuthError, AuthFlags};
 use crate::convergence::{self, AuditReport, PinMap};
 use crate::forge;
 use crate::journal;
@@ -25,6 +26,35 @@ pub struct CliOutput {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, Default, Args)]
+struct SecretSpecArgs {
+    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset.
+    #[arg(long, global = true)]
+    secretspec_file: Option<PathBuf>,
+
+    /// SecretSpec profile to read when falling back to SecretSpec.
+    #[arg(long, global = true)]
+    secretspec_profile: Option<String>,
+
+    /// SecretSpec secret key name to read (defaults to GITHUB_TOKEN).
+    #[arg(long, global = true)]
+    secretspec_secret: Option<String>,
+
+    /// Suppress the SecretSpec transparency notice on stderr.
+    #[arg(long, global = true)]
+    quiet: bool,
+}
+
+impl SecretSpecArgs {
+    fn to_auth_flags(&self) -> AuthFlags {
+        AuthFlags {
+            secretspec_file: self.secretspec_file.clone(),
+            secretspec_profile: self.secretspec_profile.clone(),
+            secretspec_secret: self.secretspec_secret.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "nix-flake-bump-cascade",
@@ -32,6 +62,9 @@ pub struct CliOutput {
     about = "Flake-input bump cascade DAG orchestrator across Nix repositories"
 )]
 struct Cli {
+    #[command(flatten)]
+    auth: SecretSpecArgs,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -243,6 +276,44 @@ impl SnapshotError {
     }
 }
 
+fn resolve_online_env(
+    cwd: &str,
+    home: &str,
+    env: &BTreeMap<String, String>,
+    auth_args: &SecretSpecArgs,
+    reason: &str,
+) -> Result<(BTreeMap<String, String>, String), CliOutput> {
+    match auth::resolve_optional_github_token(
+        Path::new(cwd),
+        home,
+        env,
+        &auth_args.to_auth_flags(),
+        reason,
+        auth_args.quiet,
+    ) {
+        Ok((Some(token), notice)) => Ok((auth::child_env_with_token(env, &token), notice)),
+        Ok((None, notice)) => Ok((env.clone(), notice)),
+        Err(err @ AuthError::InvalidConfig { .. }) => Err(CliOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
+        }),
+        Err(err) => Err(CliOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
+        }),
+    }
+}
+
+fn prepend_notice(notice: &str, stderr: String) -> String {
+    if notice.is_empty() {
+        stderr
+    } else {
+        format!("{notice}{stderr}")
+    }
+}
+
 fn load_or_fetch_snapshot(
     cwd: &str,
     home: &str,
@@ -315,6 +386,7 @@ pub fn run_with_context(
         }
     };
 
+    let auth_args = cli.auth;
     let state_root = state_folder::state_root(env);
     let marshal_bin = env
         .get("GIT_MARSHAL_BIN")
@@ -371,17 +443,35 @@ pub fn run_with_context(
                     stderr: String::new(),
                 };
             }
-            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
-            {
+            let (online_env, auth_notice) = if snapshot.is_none() {
+                let reason = format!("nix-flake-bump-cascade plan {}", effective.name());
+                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                    Ok(pair) => pair,
+                    Err(out) => return out,
+                }
+            } else {
+                (env.clone(), String::new())
+            };
+            let snap = match load_or_fetch_snapshot(
+                cwd,
+                home,
+                &online_env,
+                &effective,
+                snapshot.as_deref(),
+            ) {
                 Ok(v) => v,
-                Err(err) => return err.into_output(),
+                Err(err) => {
+                    let mut out = err.into_output();
+                    out.stderr = prepend_notice(&auth_notice, out.stderr);
+                    return out;
+                }
             };
             let probs = steps::snapshot_problems(&snap);
             if !probs.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: format!("{}\n", probs.join("\n")),
+                    stderr: prepend_notice(&auth_notice, format!("{}\n", probs.join("\n"))),
                 };
             }
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
@@ -390,7 +480,7 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: format!("{err}\n"),
+                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
                     };
                 }
             };
@@ -399,14 +489,17 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: format!("{}\n", derivation.errors.join("\n")),
+                    stderr: prepend_notice(
+                        &auth_notice,
+                        format!("{}\n", derivation.errors.join("\n")),
+                    ),
                 };
             }
             if !derivation.cycles.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: steps::show_cycles(&derivation.cycles),
+                    stderr: prepend_notice(&auth_notice, steps::show_cycles(&derivation.cycles)),
                 };
             }
             let branch_errs = check_step_branches_formatted(&effective, &derivation);
@@ -414,7 +507,7 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 2,
                     stdout: String::new(),
-                    stderr: format!("{}\n", branch_errs.join("\n")),
+                    stderr: prepend_notice(&auth_notice, format!("{}\n", branch_errs.join("\n"))),
                 };
             }
             let out = if as_json {
@@ -429,7 +522,7 @@ pub fn run_with_context(
             CliOutput {
                 exit_code: 0,
                 stdout: out,
-                stderr: String::new(),
+                stderr: auth_notice,
             }
         }
         Command::Run {
@@ -450,10 +543,28 @@ pub fn run_with_context(
                     };
                 }
             };
-            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
-            {
+            let (online_env, auth_notice) = if snapshot.is_none() || !dry_run {
+                let reason = format!("nix-flake-bump-cascade run {}", effective.name());
+                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                    Ok(pair) => pair,
+                    Err(out) => return out,
+                }
+            } else {
+                (env.clone(), String::new())
+            };
+            let snap = match load_or_fetch_snapshot(
+                cwd,
+                home,
+                &online_env,
+                &effective,
+                snapshot.as_deref(),
+            ) {
                 Ok(v) => v,
-                Err(err) => return err.into_output(),
+                Err(err) => {
+                    let mut out = err.into_output();
+                    out.stderr = prepend_notice(&auth_notice, out.stderr);
+                    return out;
+                }
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
@@ -461,11 +572,11 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: format!("{err}\n"),
+                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
                     };
                 }
             };
-            let outcome = orchestrator::run_cascade_with_pins(
+            let outcome = orchestrator::run_cascade_with_env(
                 &effective,
                 &plan_file,
                 &snap,
@@ -474,11 +585,12 @@ pub fn run_with_context(
                 merge,
                 dry_run,
                 marshal_bin,
+                &online_env,
             );
             CliOutput {
                 exit_code: outcome.exit_code,
                 stdout: outcome.stdout,
-                stderr: outcome.stderr,
+                stderr: prepend_notice(&auth_notice, outcome.stderr),
             }
         }
         Command::Status {
@@ -648,10 +760,28 @@ pub fn run_with_context(
                     };
                 }
             };
-            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
-            {
+            let (online_env, auth_notice) = if snapshot.is_none() {
+                let reason = format!("nix-flake-bump-cascade verify {}", effective.name());
+                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                    Ok(pair) => pair,
+                    Err(out) => return out,
+                }
+            } else {
+                (env.clone(), String::new())
+            };
+            let snap = match load_or_fetch_snapshot(
+                cwd,
+                home,
+                &online_env,
+                &effective,
+                snapshot.as_deref(),
+            ) {
                 Ok(v) => v,
-                Err(err) => return err.into_output(),
+                Err(err) => {
+                    let mut out = err.into_output();
+                    out.stderr = prepend_notice(&auth_notice, out.stderr);
+                    return out;
+                }
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
@@ -659,7 +789,7 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: format!("{err}\n"),
+                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
                     };
                 }
             };
@@ -668,7 +798,7 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: format!("{}\n", probs.join("\n")),
+                    stderr: prepend_notice(&auth_notice, format!("{}\n", probs.join("\n"))),
                 };
             }
             let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
@@ -676,14 +806,17 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: format!("{}\n", derivation.errors.join("\n")),
+                    stderr: prepend_notice(
+                        &auth_notice,
+                        format!("{}\n", derivation.errors.join("\n")),
+                    ),
                 };
             }
             if !derivation.cycles.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: steps::show_cycles(&derivation.cycles),
+                    stderr: prepend_notice(&auth_notice, steps::show_cycles(&derivation.cycles)),
                 };
             }
             if derivation.steps.is_empty() {
@@ -695,7 +828,7 @@ pub fn run_with_context(
                 CliOutput {
                     exit_code: 0,
                     stdout: out,
-                    stderr: String::new(),
+                    stderr: auth_notice,
                 }
             } else {
                 let out = if as_json {
@@ -713,7 +846,7 @@ pub fn run_with_context(
                 CliOutput {
                     exit_code: 1,
                     stdout: out,
-                    stderr: String::new(),
+                    stderr: auth_notice,
                 }
             }
         }
