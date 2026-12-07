@@ -104,9 +104,12 @@ pub fn run_git_marshal_sync_with_env(
     marshal_bin: &str,
     child_env: &BTreeMap<String, String>,
 ) -> Result<PrSyncResult, String> {
+    let range = format!("origin/{base}..HEAD");
     let mut cmd = Command::new(marshal_bin);
-    cmd.args(["sync", "--repo", repo, "--base", base, "--head", head])
-        .current_dir(worktree);
+    cmd.args([
+        "sync", "--repo", repo, "--base", base, "--head", head, "--range", &range,
+    ])
+    .current_dir(worktree);
     if !child_env.is_empty() {
         cmd.envs(child_env);
     }
