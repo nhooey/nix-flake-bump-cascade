@@ -5,8 +5,18 @@ use std::path::Path;
 use std::process::Command;
 
 use nix_flake_bump_cascade::cli;
-use serde_json::json;
 use tempfile::TempDir;
+
+const SECRETSPEC_GITHUB_TOKEN_TOML: &str =
+    include_str!("../test/resources/auth/secretspec-github-token.toml");
+const SECRETSPEC_TRAP_SH: &str = include_str!("../test/resources/auth/secretspec-trap.sh");
+const SECRETSPEC_STUB_SH: &str = include_str!("../test/resources/auth/secretspec-stub.sh");
+const GH_ENV_STUB_SH: &str = include_str!("../test/resources/auth/gh-env-stub.sh");
+const NIX_STUB_SH: &str = include_str!("../test/resources/auth/nix-stub.sh");
+const GIT_MARSHAL_STUB_SH: &str = include_str!("../test/resources/auth/git-marshal-stub.sh");
+const LEAF_FLAKE_LOCK: &str = include_str!("../test/resources/auth/leaf-flake.lock");
+const CONSUMER_FLAKE_LOCK: &str = include_str!("../test/resources/auth/consumer-flake.lock");
+const AUTH_SNAPSHOT_JSON: &str = include_str!("../test/resources/auth/snapshot.json");
 
 fn write_executable(path: &Path, content: &str) {
     assert!(fs::write(path, content).is_ok());
@@ -45,72 +55,11 @@ fn setup_plan_and_snapshot(root: &Path) -> (String, String) {
         );
     assert!(fs::write(&plan_path, plan_yaml).is_ok());
 
-    let initial_lock = json!({
-        "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
-                "locked": {
-                    "type": "github",
-                    "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "lastModified": 1_700_000_000,
-                    "narHash": "sha256-AAAA"
-                }
-            }
-        },
-        "root": "root",
-        "version": 7
-    });
-    assert!(
-        fs::write(
-            leaf_checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&json!({
-                "nodes": { "root": {} },
-                "root": "root",
-                "version": 7
-            }))
-            .unwrap_or_default()
-        )
-        .is_ok()
-    );
-    assert!(
-        fs::write(
-            consumer_checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    assert!(fs::write(leaf_checkout.join("flake.lock"), LEAF_FLAKE_LOCK).is_ok());
+    assert!(fs::write(consumer_checkout.join("flake.lock"), CONSUMER_FLAKE_LOCK).is_ok());
 
     let snapshot_path = root.join("snapshot.json");
-    let snapshot = json!({
-        "repositories": {
-            "octo/leaf": {
-                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
-            },
-            "octo/consumer": {
-                "tip": "cccccccccccccccccccccccccccccccccccccccc",
-                "flakes": { ".": initial_lock }
-            }
-        },
-        "compares": [
-            {
-                "repository": "octo/leaf",
-                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "files": ["src/default.nix"]
-            }
-        ]
-    });
-    assert!(
-        fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    assert!(fs::write(&snapshot_path, AUTH_SNAPSHOT_JSON).is_ok());
 
     (
         plan_path.to_string_lossy().into_owned(),
@@ -128,29 +77,21 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
     let (plan_path, snapshot_path) = setup_plan_and_snapshot(root);
 
     // Place a valid secretspec.toml AND a trap secretspec binary on PATH.
-    assert!(
-        fs::write(
-            root.join("secretspec.toml"),
-            "[profiles.default]\nGITHUB_TOKEN = { required = true }\n"
-        )
-        .is_ok()
-    );
+    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
     let trap_log = root.join("secretspec-trap.log");
-    write_executable(
-        &bin_dir.join("secretspec"),
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 99\n",
-            trap_log.display()
-        ),
-    );
+    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_TRAP_SH);
 
     let state_dir = root.join("state").to_string_lossy().into_owned();
     let empty_env = BTreeMap::from([("XDG_STATE_HOME".to_owned(), state_dir.clone())]);
     let trap_env = BTreeMap::from([
         ("PATH".to_owned(), bin_dir.to_string_lossy().into_owned()),
         ("XDG_STATE_HOME".to_owned(), state_dir),
+        (
+            "SECRETSPEC_TRAP_LOG".to_owned(),
+            trap_log.to_string_lossy().into_owned(),
+        ),
     ]);
 
     for env in [&empty_env, &trap_env] {
@@ -312,13 +253,7 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
     let (plan_path, _) = setup_plan_and_snapshot(root);
 
     let secret_token = "ghp_secret_plan_token_98765";
-    assert!(
-        fs::write(
-            root.join("secretspec.toml"),
-            "[profiles.default]\nGITHUB_TOKEN = { required = true }\n"
-        )
-        .is_ok()
-    );
+    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
@@ -334,21 +269,14 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
         .is_ok()
     );
 
-    write_executable(
-        &bin_dir.join("secretspec"),
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\nprintf '%s\\n' '{}'\n",
-            ss_log.display(),
-            secret_token
-        ),
-    );
+    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
 
-    let gh_wrapper = format!(
-        "#!/bin/sh\nprintf 'GITHUB_TOKEN=%s\\nNIX_CONFIG=%s\\n' \"${{GITHUB_TOKEN-}}\" \"${{NIX_CONFIG-}}\" >> \"{}\"\n{}",
-        gh_env_log.display(),
-        include_str!("../test/resources/forge/gh-stub.sh").trim_start_matches("#!/bin/sh\n")
+    let gh_delegate = bin_dir.join("gh-delegate");
+    write_executable(
+        &gh_delegate,
+        include_str!("../test/resources/forge/gh-stub.sh"),
     );
-    write_executable(&bin_dir.join("gh"), &gh_wrapper);
+    write_executable(&bin_dir.join("gh"), GH_ENV_STUB_SH);
 
     let env = BTreeMap::from([
         (
@@ -358,6 +286,19 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
                 bin_dir.display(),
                 std::env::var("PATH").unwrap_or_default()
             ),
+        ),
+        (
+            "SECRETSPEC_STUB_LOG".to_owned(),
+            ss_log.to_string_lossy().into_owned(),
+        ),
+        ("SECRETSPEC_STUB_TOKEN".to_owned(), secret_token.to_owned()),
+        (
+            "GH_ENV_LOG".to_owned(),
+            gh_env_log.to_string_lossy().into_owned(),
+        ),
+        (
+            "GH_DELEGATE_BIN".to_owned(),
+            gh_delegate.to_string_lossy().into_owned(),
         ),
         (
             "GH_STUB_LOG".to_owned(),
@@ -451,43 +392,13 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
         &["remote", "add", "origin", &bare.to_string_lossy()],
     );
 
-    let initial_lock = json!({
-        "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
-                "locked": {
-                    "type": "github",
-                    "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "lastModified": 1_700_000_000,
-                    "narHash": "sha256-AAAA"
-                }
-            }
-        },
-        "root": "root",
-        "version": 7
-    });
-    assert!(
-        fs::write(
-            checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    assert!(fs::write(checkout.join("flake.lock"), CONSUMER_FLAKE_LOCK).is_ok());
     run_git(&checkout, &["add", "flake.lock"]);
     run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
     run_git(&checkout, &["push", "-u", "origin", "main"]);
 
     let secret_token = "ghp_run_cascade_token_42";
-    assert!(
-        fs::write(
-            root.join("secretspec.toml"),
-            "[profiles.default]\nGITHUB_TOKEN = { required = true }\n"
-        )
-        .is_ok()
-    );
+    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
@@ -505,58 +416,21 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
         .is_ok()
     );
 
-    write_executable(
-        &bin_dir.join("secretspec"),
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\nprintf '%s\\n' '{}'\n",
-            ss_log.display(),
-            secret_token
-        ),
-    );
+    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
     write_executable(
         &bin_dir.join("gh"),
         include_str!("../test/resources/forge/gh-stub.sh"),
     );
     // Stub `nix` that records NIX_CONFIG and GITHUB_TOKEN and mutates flake.lock so git commit succeeds.
-    write_executable(
-        &bin_dir.join("nix"),
-        &format!(
-            "#!/bin/sh\nprintf 'NIX_CONFIG=%s\\nGITHUB_TOKEN=%s\\n' \"${{NIX_CONFIG-}}\" \"${{GITHUB_TOKEN-}}\" >> \"{}\"\necho '' >> flake.lock\n",
-            nix_env_log.display()
-        ),
-    );
+    write_executable(&bin_dir.join("nix"), NIX_STUB_SH);
     let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
-        &marshal_stub,
-        &format!(
-            "#!/bin/sh\nprintf 'GITHUB_TOKEN=%s\\n' \"${{GITHUB_TOKEN-}}\" >> \"{}\"\necho \"created: https://github.com/octo/consumer/pull/9\"\n",
-            marshal_env_log.display()
-        ),
-    );
+    write_executable(&marshal_stub, GIT_MARSHAL_STUB_SH);
 
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: live-run
-repositories:
-  octo/leaf:
-    checkout: {}
-    default-branch: main
-  octo/consumer:
-    checkout: {}
-    default-branch: main
-check:
-  default: "printf 'NIX_CONFIG=%s\\n' \"${{NIX_CONFIG-}}\" >> '{}'"
-"#,
-                leaf_checkout.display(),
-                checkout.display(),
-                check_env_log.display(),
-            )
-        )
-        .is_ok()
-    );
+    let plan_yaml = include_str!("../test/resources/auth/live-run-plan.yaml")
+        .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
+        .replace("__CONSUMER_CHECKOUT__", &checkout.to_string_lossy());
+    assert!(fs::write(&plan_path, plan_yaml).is_ok());
 
     let env = BTreeMap::from([
         (
@@ -566,6 +440,23 @@ check:
                 bin_dir.display(),
                 std::env::var("PATH").unwrap_or_default()
             ),
+        ),
+        (
+            "SECRETSPEC_STUB_LOG".to_owned(),
+            ss_log.to_string_lossy().into_owned(),
+        ),
+        ("SECRETSPEC_STUB_TOKEN".to_owned(), secret_token.to_owned()),
+        (
+            "NIX_ENV_LOG".to_owned(),
+            nix_env_log.to_string_lossy().into_owned(),
+        ),
+        (
+            "MARSHAL_ENV_LOG".to_owned(),
+            marshal_env_log.to_string_lossy().into_owned(),
+        ),
+        (
+            "CHECK_ENV_LOG".to_owned(),
+            check_env_log.to_string_lossy().into_owned(),
         ),
         (
             "NIX_CONFIG".to_owned(),
@@ -660,13 +551,7 @@ fn missing_secretspec_binary_fails_cleanly_when_manifest_exists() {
     let root = dir.path();
     let (plan_path, _) = setup_plan_and_snapshot(root);
 
-    assert!(
-        fs::write(
-            root.join("secretspec.toml"),
-            "[profiles.default]\nGITHUB_TOKEN = { required = true }\n"
-        )
-        .is_ok()
-    );
+    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
 
     let env = BTreeMap::from([("PATH".to_owned(), String::new())]);
     let out = cli::run_with_context(

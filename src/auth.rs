@@ -24,12 +24,8 @@ use std::process::Command;
 use thiserror::Error;
 
 /// Embedded shipped default SecretSpec configuration matching `git-marshal`.
-pub const SHIPPED_DEFAULTS_TOML: &str = "\
-[auth.secretspec]\n\
-file = \"\"\n\
-profile = \"default\"\n\
-merge_profile = \"pull-request-merge\"\n\
-secret = \"GITHUB_TOKEN\"\n";
+pub const SHIPPED_DEFAULTS_TOML: &str =
+    include_str!("../resources/nix-flake-bump-cascade/auth-defaults.toml");
 
 /// CLI flag overrides for SecretSpec token resolution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1469,14 +1465,14 @@ mod tests {
         let home = PathBuf::from("/example/home");
         let user_ss = PathBuf::from("/example/home/.config/secretspec/github.toml");
         let proj_ss = PathBuf::from("/example/repo/secretspec.toml");
-        let proj_toml = "[profiles.default]\nGITHUB_TOKEN = { required = true }\n";
+        let proj_toml = include_str!("../test/resources/auth/secretspec-github-token.toml");
 
         // Layer 4b: user auto-discovery when project secretspec does not declare secret
         let inputs = AuthInputs {
             home_dir: Some(home.clone()),
             project_secretspec: Some((
                 proj_ss.clone(),
-                "[profiles.default]\nOTHER_SECRET = { required = true }\n".to_owned(),
+                include_str!("../test/resources/auth/secretspec-other-secret.toml").to_owned(),
             )),
             user_secretspec_path: Some(user_ss.clone()),
             ..AuthInputs::default()
@@ -1523,11 +1519,11 @@ mod tests {
             home_dir: Some(home.clone()),
             user_config: Some((
                 PathBuf::from("/example/home/.config/git-marshal/config.toml"),
-                "[auth.secretspec]\nfile = \"~/user.toml\"\nprofile = \"user-prof\"\n".to_owned(),
+                include_str!("../test/resources/auth/user-config.toml").to_owned(),
             )),
             project_config: Some((
                 PathBuf::from("/example/repo/.git-marshal.toml"),
-                "[auth.secretspec]\nfile = \"/example/proj.toml\"\n".to_owned(),
+                include_str!("../test/resources/auth/project-config.toml").to_owned(),
             )),
             project_secretspec: Some((proj_ss, proj_toml.to_owned())),
             user_secretspec_path: Some(user_ss),
@@ -1595,7 +1591,7 @@ mod tests {
         let inputs = AuthInputs {
             user_config: Some((
                 PathBuf::from("/example/home/.config/git-marshal/config.toml"),
-                "[auth.secretspec]\nprofil = \"default\"\n".to_owned(),
+                include_str!("../test/resources/auth/unknown-key-config.toml").to_owned(),
             )),
             ..AuthInputs::default()
         };

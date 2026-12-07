@@ -1,0 +1,5 @@
+[auth.secretspec]
+file = ""
+profile = "default"
+merge_profile = "pull-request-merge"
+secret = "GITHUB_TOKEN"

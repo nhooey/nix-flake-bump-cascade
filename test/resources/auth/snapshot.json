@@ -1,0 +1,57 @@
+{
+  "repositories": {
+    "octo/leaf": {
+      "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "flakes": {
+        ".": {
+          "nodes": {
+            "root": {}
+          },
+          "root": "root",
+          "version": 7
+        }
+      }
+    },
+    "octo/consumer": {
+      "tip": "cccccccccccccccccccccccccccccccccccccccc",
+      "flakes": {
+        ".": {
+          "nodes": {
+            "root": {
+              "inputs": {
+                "leaf": "leaf"
+              }
+            },
+            "leaf": {
+              "original": {
+                "type": "github",
+                "owner": "octo",
+                "repo": "leaf"
+              },
+              "locked": {
+                "type": "github",
+                "owner": "octo",
+                "repo": "leaf",
+                "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "lastModified": 1700000000,
+                "narHash": "sha256-AAAA"
+              }
+            }
+          },
+          "root": "root",
+          "version": 7
+        }
+      }
+    }
+  },
+  "compares": [
+    {
+      "repository": "octo/leaf",
+      "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "files": [
+        "src/default.nix"
+      ]
+    }
+  ]
+}

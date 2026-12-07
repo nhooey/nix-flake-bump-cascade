@@ -1,0 +1,10 @@
+name: live-run
+repositories:
+  octo/leaf:
+    checkout: __LEAF_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main
+check:
+  default: "printf 'NIX_CONFIG=%s\\n' \"${NIX_CONFIG-}\" >> \"$CHECK_ENV_LOG\""
