@@ -1,0 +1,26 @@
+{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "leaf": "leaf"
+      }
+    },
+    "leaf": {
+      "original": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "leaf"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "leaf",
+        "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "lastModified": 1700000000,
+        "narHash": "sha256-AAAA"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
