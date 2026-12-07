@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::convergence::{self, AuditReport, PinMap};
+use crate::forge;
 use crate::journal;
 use crate::orchestrator;
 use crate::plan::{self, StepBranchInput};
@@ -43,7 +44,7 @@ enum Command {
         #[arg(long)]
         plan: Option<String>,
 
-        /// Path to the JSON forge snapshot file.
+        /// Path to a JSON forge snapshot file (fetches live from GitHub via `gh api` when omitted).
         #[arg(long)]
         snapshot: Option<String>,
 
@@ -74,9 +75,9 @@ enum Command {
         #[arg(long)]
         plan: String,
 
-        /// Path to the JSON forge snapshot file.
+        /// Path to a JSON forge snapshot file (fetches live from GitHub via `gh api` when omitted).
         #[arg(long)]
-        snapshot: String,
+        snapshot: Option<String>,
 
         /// Hand ready opened pull requests to the configured merge command (`git-merge-train` by default).
         #[arg(long)]
@@ -140,9 +141,9 @@ enum Command {
         #[arg(long)]
         plan: String,
 
-        /// Path to the JSON forge snapshot file.
+        /// Path to a JSON forge snapshot file (fetches live from GitHub via `gh api` when omitted).
         #[arg(long)]
-        snapshot: String,
+        snapshot: Option<String>,
 
         /// Print verification result as JSON.
         #[arg(long)]
@@ -218,6 +219,41 @@ fn read_snapshot(cwd: &str, home: &str, path: &str) -> Result<Value, String> {
     }
     let text = fs::read_to_string(p).map_err(|e| format!("snapshot: {abs}: {e}"))?;
     serde_json::from_str(&text).map_err(|e| format!("snapshot: {abs}: isn't JSON: {e}"))
+}
+
+enum SnapshotError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl SnapshotError {
+    fn into_output(self) -> CliOutput {
+        match self {
+            Self::Usage(err) => CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("{err}\n"),
+            },
+            Self::Runtime(err) => CliOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("{err}\n"),
+            },
+        }
+    }
+}
+
+fn load_or_fetch_snapshot(
+    cwd: &str,
+    home: &str,
+    env: &BTreeMap<String, String>,
+    effective: &plan::EffectivePlan,
+    snapshot: Option<&str>,
+) -> Result<Value, SnapshotError> {
+    match snapshot {
+        Some(path) => read_snapshot(cwd, home, path).map_err(SnapshotError::Usage),
+        None => forge::take_snapshot(effective, cwd, env).map_err(SnapshotError::Runtime),
+    }
 }
 
 fn check_step_branches_formatted(
@@ -318,15 +354,6 @@ pub fn run_with_context(
                             .to_owned(),
                 };
             }
-            if !show_config && snapshot.is_none() {
-                return CliOutput {
-                    exit_code: 2,
-                    stdout: String::new(),
-                    stderr:
-                        "nix-flake-bump-cascade: plan needs --snapshot <file>, or --show-config\n"
-                            .to_owned(),
-                };
-            }
             let effective = match plan_files::load_plan(cwd, home, &plan_path) {
                 Ok(p) => p,
                 Err(errs) => {
@@ -344,16 +371,10 @@ pub fn run_with_context(
                     stderr: String::new(),
                 };
             }
-            let snap_path = snapshot.as_deref().unwrap_or("");
-            let snap = match read_snapshot(cwd, home, snap_path) {
+            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
+            {
                 Ok(v) => v,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return err.into_output(),
             };
             let probs = steps::snapshot_problems(&snap);
             if !probs.is_empty() {
@@ -429,15 +450,10 @@ pub fn run_with_context(
                     };
                 }
             };
-            let snap = match read_snapshot(cwd, home, &snapshot) {
+            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
+            {
                 Ok(v) => v,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return err.into_output(),
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
@@ -632,15 +648,10 @@ pub fn run_with_context(
                     };
                 }
             };
-            let snap = match read_snapshot(cwd, home, &snapshot) {
+            let snap = match load_or_fetch_snapshot(cwd, home, env, &effective, snapshot.as_deref())
+            {
                 Ok(v) => v,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return err.into_output(),
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,

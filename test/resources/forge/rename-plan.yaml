@@ -1,0 +1,13 @@
+name: rename-test
+repositories:
+  octo/new-leaf:
+    checkout: /srv/new-leaf
+    default-branch: main
+  octo/consumer:
+    checkout: /srv/consumer
+    default-branch: main
+rewrite-inputs:
+  octo/old-leaf:
+    repository: octo/new-leaf
+    input-names:
+      leaf: new-leaf

@@ -1,0 +1,8 @@
+name: live-test
+repositories:
+  octo/leaf:
+    checkout: /srv/leaf
+    default-branch: main
+  octo/app:
+    checkout: /srv/app
+    default-branch: main

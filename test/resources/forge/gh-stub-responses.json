@@ -1,0 +1,62 @@
+{
+  "repos/octo/leaf/commits/main": {
+    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "repos/octo/leaf/git/trees/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?recursive=1": {
+    "tree": [
+      {
+        "path": "flake.lock",
+        "type": "blob"
+      }
+    ]
+  },
+  "repos/octo/leaf/contents/flake.lock?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+    "nodes": {
+      "root": {}
+    },
+    "root": "root",
+    "version": 7
+  },
+  "repos/octo/consumer/commits/main": {
+    "sha": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "repos/octo/consumer/git/trees/cccccccccccccccccccccccccccccccccccccccc?recursive=1": {
+    "tree": [
+      {
+        "path": "flake.lock",
+        "type": "blob"
+      }
+    ]
+  },
+  "repos/octo/consumer/contents/flake.lock?ref=cccccccccccccccccccccccccccccccccccccccc": {
+    "nodes": {
+      "root": {
+        "inputs": {
+          "leaf": "leaf"
+        }
+      },
+      "leaf": {
+        "original": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf"
+        },
+        "locked": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf",
+          "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "root": "root",
+    "version": 7
+  },
+  "repos/octo/leaf/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+    "files": [
+      {
+        "filename": "flake.nix"
+      }
+    ]
+  }
+}

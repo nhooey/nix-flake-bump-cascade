@@ -116,6 +116,7 @@
                 inherit cargoArtifacts;
                 nativeCheckInputs = [
                   pkgs.git
+                  pkgs.jq
                   (pkgs.lib.getBin pkgs.nix)
                 ];
               }
@@ -151,6 +152,7 @@
               pkgs.cargo
               pkgs.clippy
               pkgs.git
+              pkgs.jq
               pkgs.nixfmt
               pkgs.rustc
               pkgs.rustfmt

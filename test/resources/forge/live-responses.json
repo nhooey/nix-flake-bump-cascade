@@ -1,0 +1,106 @@
+{
+  "repos/octo/leaf/commits/main": {
+    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "repos/octo/leaf/git/trees/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?recursive=1": {
+    "tree": [
+      {
+        "path": "flake.lock",
+        "type": "blob"
+      },
+      {
+        "path": "flake.nix",
+        "type": "blob"
+      }
+    ]
+  },
+  "repos/octo/leaf/contents/flake.lock?ref=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+    "nodes": {
+      "root": {}
+    },
+    "root": "root",
+    "version": 7
+  },
+  "repos/octo/app/commits/main": {
+    "sha": "cccccccccccccccccccccccccccccccccccccccc"
+  },
+  "repos/octo/app/git/trees/cccccccccccccccccccccccccccccccccccccccc?recursive=1": {
+    "tree": [
+      {
+        "path": "flake.lock",
+        "type": "blob"
+      },
+      {
+        "path": "sub/flake.lock",
+        "type": "blob"
+      }
+    ]
+  },
+  "repos/octo/app/contents/flake.lock?ref=cccccccccccccccccccccccccccccccccccccccc": {
+    "nodes": {
+      "root": {
+        "inputs": {
+          "leaf": "leaf"
+        }
+      },
+      "leaf": {
+        "original": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf"
+        },
+        "locked": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf",
+          "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    "root": "root",
+    "version": 7
+  },
+  "repos/octo/app/contents/sub/flake.lock?ref=cccccccccccccccccccccccccccccccccccccccc": {
+    "nodes": {
+      "root": {
+        "inputs": {
+          "leaf_rel": "leaf_rel"
+        }
+      },
+      "leaf_rel": {
+        "original": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf",
+          "ref": "release/v1"
+        },
+        "locked": {
+          "type": "github",
+          "owner": "octo",
+          "repo": "leaf",
+          "rev": "1111111111111111111111111111111111111111"
+        }
+      }
+    },
+    "root": "root",
+    "version": 7
+  },
+  "repos/octo/leaf/commits/release/v1": {
+    "sha": "dddddddddddddddddddddddddddddddddddddddd"
+  },
+  "repos/octo/leaf/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+    "files": [
+      {
+        "filename": "src/lib.nix",
+        "previous_filename": "src/old.nix"
+      }
+    ]
+  },
+  "repos/octo/leaf/compare/1111111111111111111111111111111111111111...dddddddddddddddddddddddddddddddddddddddd": {
+    "files": [
+      {
+        "filename": "flake.nix"
+      }
+    ]
+  }
+}
