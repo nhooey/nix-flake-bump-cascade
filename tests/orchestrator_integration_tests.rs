@@ -176,9 +176,12 @@ merge:
         assert_eq!(pr.url, "https://github.com/octo/consumer/pull/7");
     }
     let marshal_calls = fs::read_to_string(&marshal_log).unwrap_or_default();
-    assert!(marshal_calls.contains(
-        "sync --repo octo/consumer --base main --head bump-flake-inputs-integration-root"
-    ));
+    assert!(
+        marshal_calls.contains(
+            "sync --repo octo/consumer --base main --head bump-flake-inputs-integration-root --range origin/main..HEAD"
+        ),
+        "unexpected git-marshal invocation: {marshal_calls}"
+    );
 
     // 5. Test `merge-list.txt` + `git-merge-train` invocation
     let state_home = root.join("state");
@@ -291,4 +294,47 @@ merge:
         assert!(merge_calls.contains("--from"));
         assert!(merge_calls.contains("--report"));
     }
+}
+
+#[test]
+fn run_git_marshal_sync_passes_explicit_origin_range() {
+    let Some(dir) = TempDir::new().ok() else {
+        return;
+    };
+    let root = dir.path();
+    let marshal_log = root.join("marshal-args.log");
+    let marshal_stub = root.join("git-marshal");
+    write_executable(
+        &marshal_stub,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"created: https://github.com/octo/app/pull/42\"\n",
+            marshal_log.display()
+        ),
+    );
+
+    let sync_res = orchestrator::run_git_marshal_sync(
+        root,
+        "octo/app",
+        "master",
+        "bump-flake-inputs",
+        &marshal_stub.to_string_lossy(),
+    );
+    assert!(sync_res.is_ok(), "git-marshal sync failed: {sync_res:?}");
+
+    let logged = fs::read_to_string(&marshal_log).unwrap_or_default();
+    let args: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        args,
+        vec![
+            "sync",
+            "--repo",
+            "octo/app",
+            "--base",
+            "master",
+            "--head",
+            "bump-flake-inputs",
+            "--range",
+            "origin/master..HEAD",
+        ]
+    );
 }
