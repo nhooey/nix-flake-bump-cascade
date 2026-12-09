@@ -267,3 +267,67 @@ fn rewrite_inputs_triggers_step_even_when_not_behind() {
     assert_eq!(inp.renamed_from.as_deref(), Some("octo/old-gears"));
     assert_eq!(inp.reasons, vec!["rename".to_owned()]);
 }
+
+#[test]
+fn agentelegraph_to_agent_plugins_nixpkgs_edge_and_ignore_paths() {
+    let eff = build_plan(
+        &["nhooey/agentelegraph", "nhooey/agent-plugins-nixpkgs"],
+        "ignore-paths: [skills-devshell]\n",
+    );
+
+    let make_snapshot = |changed_file: &str| {
+        json!({
+            "repositories": {
+                "nhooey/agentelegraph": {
+                    "tip": "ag1",
+                    "flakes": {
+                        ".": lock_with(&[]),
+                        "skills-devshell": lock_with(&[]),
+                    }
+                },
+                "nhooey/agent-plugins-nixpkgs": {
+                    "tip": "apn0",
+                    "flakes": {
+                        ".": lock_with(&[(
+                            "agentelegraph",
+                            github_node("nhooey/agentelegraph", "ag0", None)
+                        )]),
+                        "skills-devshell": lock_with(&[]),
+                    }
+                }
+            },
+            "compares": [
+                {
+                    "repository": "nhooey/agentelegraph",
+                    "base": "ag0",
+                    "head": "ag1",
+                    "files": [changed_file]
+                }
+            ]
+        })
+    };
+
+    // Code change in agentelegraph schedules a Round 1 lock-update step in agent-plugins-nixpkgs.
+    let code_deriv = steps::derive_steps(&eff, &make_snapshot("src/main.rs"));
+    assert!(code_deriv.errors.is_empty());
+    assert!(code_deriv.cycles.is_empty());
+    assert_eq!(code_deriv.rounds.len(), 1);
+    assert_eq!(code_deriv.steps.len(), 1);
+    let step = &code_deriv.steps[0];
+    assert_eq!(step.id, "nhooey/agent-plugins-nixpkgs~1");
+    assert_eq!(step.round, 1);
+    assert_eq!(step.dirs, vec![".".to_owned()]);
+    assert_eq!(step.inputs, vec!["agentelegraph".to_owned()]);
+    assert_eq!(step.targets.len(), 1);
+    assert_eq!(step.targets[0].input, "agentelegraph");
+    assert_eq!(step.targets[0].target, TargetRef::Rev("ag1".to_owned()));
+
+    // skills-devshell-only commit in agentelegraph is ignored and produces no step.
+    let devshell_deriv = steps::derive_steps(&eff, &make_snapshot("skills-devshell/flake.lock"));
+    assert!(devshell_deriv.errors.is_empty());
+    assert!(devshell_deriv.cycles.is_empty());
+    assert!(
+        devshell_deriv.steps.is_empty(),
+        "skills-devshell-only commit in agentelegraph must not trigger agent-plugins-nixpkgs bump"
+    );
+}
