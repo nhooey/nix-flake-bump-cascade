@@ -115,9 +115,20 @@ pub struct EffectivePlan {
 #[derive(Debug, Clone)]
 pub struct EffectivePlanInput {
     pub defaults: Result<Layer, String>,
+    pub user_config: Option<Result<Layer, String>>,
     pub plan: Result<Layer, String>,
     pub manifest: Option<Result<Layer, String>>,
+    pub extra_layers: Vec<Layer>,
     pub plan_path: String,
+    pub home: String,
+}
+
+/// Input to `effective_config` (config-only resolution without requiring a plan file).
+#[derive(Debug, Clone)]
+pub struct EffectiveConfigInput {
+    pub defaults: Result<Layer, String>,
+    pub user_config: Option<Result<Layer, String>>,
+    pub extra_layers: Vec<Layer>,
     pub home: String,
 }
 
@@ -589,6 +600,33 @@ pub fn read_layer(source: &str, text: &str, path: Option<String>) -> Result<Laye
     })
 }
 
+/// Parses a sparse user YAML config file into a `Layer`.
+///
+/// An empty or comment-only file is treated as an empty mapping `{}` so an
+/// empty user config yields exact defaults; any non-mapping document is rejected.
+pub fn read_sparse_layer(source: &str, text: &str, path: Option<String>) -> Result<Layer, String> {
+    let parsed = parse_yaml(text).map_err(|e| format!("{source}: {e}"))?;
+    let data = if parsed.data.is_null()
+        && text.lines().all(|line| {
+            let trimmed = line.trim();
+            trimmed.is_empty() || trimmed.starts_with('#')
+        }) {
+        YamlValue::Map(BTreeMap::new())
+    } else if matches!(parsed.data, YamlValue::Map(_)) {
+        parsed.data
+    } else {
+        return Err(format!(
+            "{source}: must hold a mapping, not {}",
+            render_value(&parsed.data)
+        ));
+    };
+    Ok(Layer {
+        source: source.to_owned(),
+        path,
+        data,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Path resolution
 // ---------------------------------------------------------------------------
@@ -837,6 +875,17 @@ fn is_path_str(s: &str) -> bool {
     !s.is_empty() && !s.contains('\0')
 }
 
+fn is_optional_path_str(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    !s.trim().is_empty() && !s.contains('\0')
+}
+
+fn is_non_empty_str(s: &str) -> bool {
+    !s.trim().is_empty() && !s.contains('\0')
+}
+
 fn is_command_str(s: &str) -> bool {
     !s.trim().is_empty() && !s.contains('\0')
 }
@@ -867,6 +916,8 @@ enum SchemaKind {
     Directory,
     IgnorePath,
     Path,
+    OptionalPath,
+    NonEmptyString,
     Branch,
     Command,
     Flakes,
@@ -1038,6 +1089,17 @@ fn root_schema() -> Schema {
                 ("cwd", Schema::req(SchemaKind::Path)),
             ])),
         ),
+        (
+            "auth",
+            Schema::req(SchemaKind::Record(vec![(
+                "secretspec",
+                Schema::req(SchemaKind::Record(vec![
+                    ("file", Schema::opt(SchemaKind::OptionalPath)),
+                    ("profile", Schema::req(SchemaKind::NonEmptyString)),
+                    ("secret", Schema::req(SchemaKind::NonEmptyString)),
+                ])),
+            )])),
+        ),
     ]))
 }
 
@@ -1070,6 +1132,8 @@ pub fn record_paths() -> Vec<Vec<String>> {
             | SchemaKind::Directory
             | SchemaKind::IgnorePath
             | SchemaKind::Path
+            | SchemaKind::OptionalPath
+            | SchemaKind::NonEmptyString
             | SchemaKind::Branch
             | SchemaKind::Command
             | SchemaKind::Flakes => Vec::new(),
@@ -1129,6 +1193,8 @@ fn check_string_kind(
         ),
         SchemaKind::IgnorePath => check(is_ignore_path, "a path relative to the repository's top"),
         SchemaKind::Path => check(is_path_str, "a path"),
+        SchemaKind::OptionalPath => check(is_optional_path_str, "a path or \"\" to unset"),
+        SchemaKind::NonEmptyString => check(is_non_empty_str, "a non-empty string"),
         SchemaKind::Branch => check(is_branch_name, "a branch name"),
         SchemaKind::Command => check(is_command_str, "a command"),
         SchemaKind::Flakes => {
@@ -1415,6 +1481,8 @@ fn check_value(schema: &Schema, v: &YamlValue, path: &[PathSegment]) -> Vec<Vali
         | SchemaKind::Directory
         | SchemaKind::IgnorePath
         | SchemaKind::Path
+        | SchemaKind::OptionalPath
+        | SchemaKind::NonEmptyString
         | SchemaKind::Branch
         | SchemaKind::Command
         | SchemaKind::Flakes => check_string_kind(&schema.kind, v, path),
@@ -1711,10 +1779,92 @@ pub fn manifest_file(plan_layer: &Layer, plan_dir: &str, home: &str) -> Option<S
     absolute_path(plan_dir, home, raw)
 }
 
-/// Merges defaults, plan, and optional manifest layer, resolves relative paths,
+fn expand_tilde_str(raw: &str, home: &str) -> String {
+    if home.is_empty() {
+        return raw.to_owned();
+    }
+    if raw == "~" {
+        return home.to_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let trimmed_home = strip_trailing_slash(home);
+        return format!("{trimmed_home}/{rest}");
+    }
+    raw.to_owned()
+}
+
+fn normalize_auth_secretspec(config: &mut YamlValue, home: &str) {
+    if let YamlValue::Map(root) = config
+        && let Some(YamlValue::Map(auth_map)) = root.get_mut("auth")
+        && let Some(YamlValue::Map(ss_map)) = auth_map.get_mut("secretspec")
+    {
+        if let Some(YamlValue::Str(raw_file)) = ss_map.get("file").cloned() {
+            let next = if raw_file.is_empty() {
+                YamlValue::Null
+            } else {
+                YamlValue::Str(expand_tilde_str(&raw_file, home))
+            };
+            ss_map.insert("file".to_owned(), next);
+        }
+        if let Some(YamlValue::Str(raw_profile)) = ss_map.get("profile").cloned() {
+            ss_map.insert(
+                "profile".to_owned(),
+                YamlValue::Str(raw_profile.trim().to_owned()),
+            );
+        }
+        if let Some(YamlValue::Str(raw_secret)) = ss_map.get("secret").cloned() {
+            ss_map.insert(
+                "secret".to_owned(),
+                YamlValue::Str(raw_secret.trim().to_owned()),
+            );
+        }
+    }
+}
+
+/// Merges defaults, optional user config, and extra override layers (environment
+/// and CLI flags), validates the schema, and normalizes `auth.secretspec` values.
+///
+/// Unlike [`effective_plan`], this does not require `name` or `repositories` so
+/// `config show` can inspect user/env/CLI configuration without a plan file.
+pub fn effective_config(input: EffectiveConfigInput) -> Result<EffectivePlan, Vec<String>> {
+    let defaults = input.defaults.map_err(|e| vec![e])?;
+    let user_config = match input.user_config {
+        Some(res) => Some(res.map_err(|e| vec![e])?),
+        None => None,
+    };
+
+    let mut layers = vec![defaults];
+    if let Some(user) = user_config {
+        layers.push(user);
+    }
+    layers.extend(input.extra_layers);
+
+    let (mut config, origins) = merge_layers(&layers);
+    let schema_errors = validate_schema(&config);
+    if !schema_errors.is_empty() {
+        let formatted = schema_errors
+            .into_iter()
+            .map(|err| {
+                let src = origin_of(&origins, &err.path).unwrap_or("config");
+                format!("{src}: {} {}", path_string(&err.path), err.message)
+            })
+            .collect();
+        return Err(formatted);
+    }
+
+    normalize_auth_secretspec(&mut config, &input.home);
+    Ok(EffectivePlan { config, origins })
+}
+
+/// Merges defaults, optional user config, plan, optional manifest layer, and
+/// extra override layers (environment and CLI flags), resolves relative paths,
 /// and validates schema and cross-key references.
 pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<String>> {
     let defaults = input.defaults.map_err(|e| vec![e])?;
+    let user_config = match input.user_config {
+        Some(res) => Some(res.map_err(|e| vec![e])?),
+        None => None,
+    };
     let plan = input.plan.map_err(|e| vec![e])?;
 
     let has_from = plan
@@ -1758,14 +1908,15 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
         | YamlValue::Seq(_)) => other,
     };
 
-    let mut layers = vec![
-        defaults,
-        Layer {
-            source: plan.source,
-            path: plan.path,
-            data: resolved_plan_data,
-        },
-    ];
+    let mut layers = vec![defaults];
+    if let Some(user) = user_config {
+        layers.push(user);
+    }
+    layers.push(Layer {
+        source: plan.source,
+        path: plan.path,
+        data: resolved_plan_data,
+    });
 
     if let Some(m) = manifest {
         let m_dir = m
@@ -1783,6 +1934,8 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
             data: wrapped,
         });
     }
+
+    layers.extend(input.extra_layers);
 
     let (mut config, origins) = merge_layers(&layers);
     if let YamlValue::Map(ref mut root) = config
@@ -1815,6 +1968,7 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
         return Err(formatted);
     }
 
+    normalize_auth_secretspec(&mut config, &input.home);
     Ok(EffectivePlan { config, origins })
 }
 
@@ -1828,6 +1982,44 @@ impl EffectivePlan {
             .get_path(&["name"])
             .and_then(YamlValue::as_str)
             .unwrap_or("")
+    }
+
+    /// Returns the resolved `auth.secretspec.file` path, if set.
+    #[must_use]
+    pub fn auth_secretspec_file(&self) -> Option<PathBuf> {
+        self.config
+            .get_path(&["auth", "secretspec", "file"])
+            .and_then(YamlValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    }
+
+    /// Returns the resolved `auth.secretspec.profile`.
+    #[must_use]
+    pub fn auth_secretspec_profile(&self) -> &str {
+        self.config
+            .get_path(&["auth", "secretspec", "profile"])
+            .and_then(YamlValue::as_str)
+            .unwrap_or("")
+    }
+
+    /// Returns the resolved `auth.secretspec.secret`.
+    #[must_use]
+    pub fn auth_secretspec_secret(&self) -> &str {
+        self.config
+            .get_path(&["auth", "secretspec", "secret"])
+            .and_then(YamlValue::as_str)
+            .unwrap_or("")
+    }
+
+    /// Returns the provenance source string for a dotted key path.
+    #[must_use]
+    pub fn origin_for(&self, keys: &[&str]) -> Option<&str> {
+        let path: Vec<PathSegment> = keys
+            .iter()
+            .map(|k| PathSegment::Key((*k).to_owned()))
+            .collect();
+        origin_of(&self.origins, &path)
     }
 
     pub fn manifest(&self) -> BTreeMap<String, RepoEntry> {

@@ -60,8 +60,10 @@ fn build_plan(yaml: &str) -> Option<EffectivePlan> {
     });
     let eff = nix_flake_bump_cascade::plan::effective_plan(EffectivePlanInput {
         defaults,
+        user_config: None,
         plan: plan_layer,
         manifest: None,
+        extra_layers: Vec::new(),
         plan_path: "/tmp/plan.yaml".to_owned(),
         home: "/tmp".to_owned(),
     });

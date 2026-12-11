@@ -108,6 +108,33 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
         );
         assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
 
+        // config show --defaults
+        let out = cli::run_with_context(
+            &[
+                "nix-flake-bump-cascade".to_owned(),
+                "config".to_owned(),
+                "show".to_owned(),
+                "--defaults".to_owned(),
+            ],
+            &root.to_string_lossy(),
+            &root.to_string_lossy(),
+            env,
+        );
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+        // config show
+        let out = cli::run_with_context(
+            &[
+                "nix-flake-bump-cascade".to_owned(),
+                "config".to_owned(),
+                "show".to_owned(),
+            ],
+            &root.to_string_lossy(),
+            &root.to_string_lossy(),
+            env,
+        );
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
         // plan --show-config
         let out = cli::run_with_context(
             &[
@@ -571,5 +598,331 @@ fn missing_secretspec_binary_fails_cleanly_when_manifest_exists() {
             .contains("`secretspec` binary was not found on PATH"),
         "stderr: {}",
         out.stderr
+    );
+}
+
+#[test]
+fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
+    let dir = TempDir::new().ok();
+    let Some(dir) = dir else {
+        return;
+    };
+    let root = dir.path();
+    let home = root.join("home");
+    let xdg_config = root.join("xdg-config");
+    let app_config_dir = xdg_config.join("nix-flake-bump-cascade");
+    assert!(fs::create_dir_all(&home).is_ok());
+    assert!(fs::create_dir_all(&app_config_dir).is_ok());
+
+    let home_str = home.to_string_lossy().into_owned();
+    let root_str = root.to_string_lossy().into_owned();
+    let user_cfg_path = app_config_dir.join("config.yaml");
+    let base_env = BTreeMap::from([(
+        "XDG_CONFIG_HOME".to_owned(),
+        xdg_config.to_string_lossy().into_owned(),
+    )]);
+
+    // 1. config show --defaults prints shipped defaults verbatim.
+    let defaults_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "show".to_owned(),
+            "--defaults".to_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(defaults_out.exit_code, 0, "stderr: {}", defaults_out.stderr);
+    assert_eq!(
+        defaults_out.stdout,
+        nix_flake_bump_cascade::plan_files::DEFAULTS_TEXT
+    );
+
+    // 2. Empty / comment-only user config.yaml yields exact shipped defaults.
+    assert!(fs::write(&user_cfg_path, "# sparse user config\n\n").is_ok());
+    let empty_user_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "show".to_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(
+        empty_user_out.exit_code, 0,
+        "stderr: {}",
+        empty_user_out.stderr
+    );
+    assert!(
+        empty_user_out
+            .stdout
+            .contains("file: null  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"),
+        "stdout:\n{}",
+        empty_user_out.stdout
+    );
+    assert!(
+        empty_user_out.stdout.contains(
+            "profile: default  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"
+        ),
+        "stdout:\n{}",
+        empty_user_out.stdout
+    );
+
+    // 3. Sparse user YAML overrides file (with tilde expansion) and profile; secret stays default.
+    assert!(
+        fs::write(
+            &user_cfg_path,
+            include_str!("../test/resources/auth/user-config.yaml")
+        )
+        .is_ok()
+    );
+    let user_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "show".to_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(user_out.exit_code, 0, "stderr: {}", user_out.stderr);
+    let expected_user_file = format!("{home_str}/user.toml");
+    assert!(
+        user_out.stdout.contains(&format!(
+            "file: {expected_user_file}  # user: {}",
+            user_cfg_path.display()
+        )),
+        "stdout:\n{}",
+        user_out.stdout
+    );
+    assert!(
+        user_out.stdout.contains(&format!(
+            "profile: user-prof  # user: {}",
+            user_cfg_path.display()
+        )),
+        "stdout:\n{}",
+        user_out.stdout
+    );
+    assert!(
+        user_out.stdout.contains(
+            "secret: GITHUB_TOKEN  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"
+        ),
+        "stdout:\n{}",
+        user_out.stdout
+    );
+
+    // 4. Plan YAML overrides user YAML, Env overrides Plan YAML, CLI overrides Env.
+    let (plan_path, _) = setup_plan_and_snapshot(root);
+    let plan_with_auth = format!(
+        "{}\nauth:\n  secretspec:\n    file: ~/plan-ss.toml\n",
+        fs::read_to_string(&plan_path).unwrap_or_default()
+    );
+    assert!(fs::write(&plan_path, plan_with_auth).is_ok());
+
+    let mut env_with_override = base_env.clone();
+    env_with_override.insert(
+        "NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE".to_owned(),
+        "env-prof".to_owned(),
+    );
+
+    let layered_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "--secretspec-secret".to_owned(),
+            "CLI_TOKEN".to_owned(),
+            "config".to_owned(),
+            "show".to_owned(),
+            "--plan".to_owned(),
+            plan_path.clone(),
+        ],
+        &root_str,
+        &home_str,
+        &env_with_override,
+    );
+    assert_eq!(layered_out.exit_code, 0, "stderr: {}", layered_out.stderr);
+    assert!(
+        layered_out.stdout.contains(&format!(
+            "file: {home_str}/plan-ss.toml  # plan: {plan_path}"
+        )),
+        "stdout:\n{}",
+        layered_out.stdout
+    );
+    assert!(
+        layered_out
+            .stdout
+            .contains("profile: env-prof  # env: NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE"),
+        "stdout:\n{}",
+        layered_out.stdout
+    );
+    assert!(
+        layered_out
+            .stdout
+            .contains("secret: CLI_TOKEN  # cli: --secretspec-secret"),
+        "stdout:\n{}",
+        layered_out.stdout
+    );
+
+    // 5. Explicit unsetting via CLI `--secretspec-file ""` and plan `file: null`.
+    let unset_cli_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "--secretspec-file".to_owned(),
+            String::new(),
+            "config".to_owned(),
+            "show".to_owned(),
+            "--plan".to_owned(),
+            plan_path.clone(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(
+        unset_cli_out.exit_code, 0,
+        "stderr: {}",
+        unset_cli_out.stderr
+    );
+    assert!(
+        unset_cli_out
+            .stdout
+            .contains("file: null  # cli: --secretspec-file"),
+        "stdout:\n{}",
+        unset_cli_out.stdout
+    );
+
+    let plan_unset_path = root.join("plan-unset.yaml");
+    let plan_unset_yaml = fs::read_to_string(&plan_path)
+        .unwrap_or_default()
+        .replace("file: ~/plan-ss.toml", "file: null");
+    assert!(fs::write(&plan_unset_path, plan_unset_yaml).is_ok());
+    let unset_plan_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "plan".to_owned(),
+            "--plan".to_owned(),
+            plan_unset_path.to_string_lossy().into_owned(),
+            "--show-config".to_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(
+        unset_plan_out.exit_code, 0,
+        "stderr: {}",
+        unset_plan_out.stderr
+    );
+    assert!(
+        unset_plan_out.stdout.contains(&format!(
+            "file: null  # plan: {}",
+            plan_unset_path.display()
+        )),
+        "stdout:\n{}",
+        unset_plan_out.stdout
+    );
+
+    // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml without CLI flags.
+    let bin_dir = root.join("bin");
+    assert!(fs::create_dir_all(&bin_dir).is_ok());
+    let ss_log = root.join("secretspec-xdg.log");
+    let gh_log = root.join("gh-xdg.log");
+    let gh_responses = root.join("gh-stub-responses.json");
+    assert!(
+        fs::write(
+            &gh_responses,
+            include_str!("../test/resources/forge/gh-stub-responses.json")
+        )
+        .is_ok()
+    );
+    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
+    write_executable(
+        &bin_dir.join("gh"),
+        include_str!("../test/resources/forge/gh-stub.sh"),
+    );
+
+    let (plain_plan_path, _) = setup_plan_and_snapshot(root);
+    let mut live_env = base_env.clone();
+    live_env.insert(
+        "PATH".to_owned(),
+        format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    live_env.insert(
+        "SECRETSPEC_STUB_LOG".to_owned(),
+        ss_log.to_string_lossy().into_owned(),
+    );
+    live_env.insert(
+        "SECRETSPEC_STUB_TOKEN".to_owned(),
+        "ghp_from_xdg_config".to_owned(),
+    );
+    live_env.insert(
+        "GH_STUB_LOG".to_owned(),
+        gh_log.to_string_lossy().into_owned(),
+    );
+    live_env.insert(
+        "GH_STUB_RESPONSES".to_owned(),
+        gh_responses.to_string_lossy().into_owned(),
+    );
+
+    let live_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "plan".to_owned(),
+            "--plan".to_owned(),
+            plain_plan_path,
+        ],
+        &root_str,
+        &home_str,
+        &live_env,
+    );
+    assert_eq!(live_out.exit_code, 0, "stderr: {}", live_out.stderr);
+    let ss_calls = fs::read_to_string(&ss_log).unwrap_or_default();
+    assert!(
+        ss_calls.contains(&format!("--file {expected_user_file}")),
+        "ss_calls: {ss_calls}"
+    );
+    assert!(
+        ss_calls.contains("--profile user-prof"),
+        "ss_calls: {ss_calls}"
+    );
+
+    // 7. Unknown key in XDG user config.yaml fails with exit 2 and nearest-key suggestion.
+    assert!(
+        fs::write(
+            &user_cfg_path,
+            include_str!("../test/resources/auth/unknown-key-config.yaml")
+        )
+        .is_ok()
+    );
+    let bad_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "show".to_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(bad_out.exit_code, 2, "stdout: {}", bad_out.stdout);
+    assert!(
+        bad_out.stderr.contains("auth.secretspec.profil"),
+        "stderr: {}",
+        bad_out.stderr
+    );
+    assert!(
+        bad_out
+            .stderr
+            .contains("the nearest is auth.secretspec.profile"),
+        "stderr: {}",
+        bad_out.stderr
     );
 }

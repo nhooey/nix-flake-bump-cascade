@@ -10,9 +10,12 @@
 # YAML reads an unquoted yes, no, on or off as a boolean, an unquoted number
 # such as 2024 as a number, and a bare ~ as null, so quote such a string.
 # Repository names, "owner/name", compare without case everywhere.
-# `nix-flake-bump-cascade plan --show-defaults` prints this file, and
-# `nix-flake-bump-cascade plan --plan <file> --show-config` the merged plan,
-# each value with the file it came from.
+# `nix-flake-bump-cascade config show --defaults` (or `plan --show-defaults`)
+# prints this file; `nix-flake-bump-cascade config show` (or
+# `plan --plan <file> --show-config`) prints the effective merged config, each
+# value with the layer it came from.
+# Sparse user-level overrides live in
+# ${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml.
 
 # The run's name, which names its state folder,
 # ${XDG_STATE_HOME:-~/.local/state}/nix-flake-bump-cascade/<name>/.
@@ -145,3 +148,17 @@ merge:
   # The command's working directory, relative to the plan file's folder or
   # starting with "~/".
   cwd: .
+
+# Authentication settings for online GitHub API and Nix flake operations.
+# Secret values are never stored here; SecretSpec resolves them at runtime.
+auth:
+  # SecretSpec configuration used when GH_TOKEN and GITHUB_TOKEN are unset.
+  secretspec:
+    # Path to a SecretSpec TOML file, absolute or starting with "~/".
+    # null or "": unset, falling back to secretspec.toml and
+    # ${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml.
+    file: null
+    # SecretSpec profile to read when resolving the GitHub token.
+    profile: default
+    # SecretSpec secret key name to read.
+    secret: GITHUB_TOKEN

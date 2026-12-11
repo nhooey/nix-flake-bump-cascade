@@ -1,0 +1,3 @@
+auth:
+  secretspec:
+    file: /example/plan.toml
