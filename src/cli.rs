@@ -28,9 +28,10 @@ pub struct CliOutput {
 
 #[derive(Debug, Clone, Default, Args)]
 struct SecretSpecArgs {
-    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset.
+    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset
+    /// (pass `""` to unset).
     #[arg(long, global = true)]
-    secretspec_file: Option<PathBuf>,
+    secretspec_file: Option<String>,
 
     /// SecretSpec profile to read when falling back to SecretSpec.
     #[arg(long, global = true)]
@@ -48,7 +49,7 @@ struct SecretSpecArgs {
 impl SecretSpecArgs {
     fn to_auth_flags(&self) -> AuthFlags {
         AuthFlags {
-            secretspec_file: self.secretspec_file.clone(),
+            secretspec_file: self.secretspec_file.as_deref().map(PathBuf::from),
             secretspec_profile: self.secretspec_profile.clone(),
             secretspec_secret: self.secretspec_secret.clone(),
         }
@@ -214,6 +215,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect effective layered configuration and shipped defaults.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print the effective merged configuration with per-key provenance
+    /// comments, or the shipped defaults file when `--defaults` is given.
+    Show {
+        /// Print the shipped defaults file verbatim.
+        #[arg(long)]
+        defaults: bool,
+
+        /// Optional path to a YAML plan file to merge over user config.
+        #[arg(long)]
+        plan: Option<String>,
+    },
 }
 
 fn load_pin_map(
@@ -280,16 +302,17 @@ fn resolve_online_env(
     cwd: &str,
     home: &str,
     env: &BTreeMap<String, String>,
-    auth_args: &SecretSpecArgs,
+    effective: &plan::EffectivePlan,
+    quiet: bool,
     reason: &str,
 ) -> Result<(BTreeMap<String, String>, String), CliOutput> {
-    match auth::resolve_optional_github_token(
+    match auth::resolve_optional_github_token_with_plan(
         Path::new(cwd),
         home,
         env,
-        &auth_args.to_auth_flags(),
+        effective,
         reason,
-        auth_args.quiet,
+        quiet,
     ) {
         Ok((Some(token), notice)) => Ok((auth::child_env_with_token(env, &token), notice)),
         Ok((None, notice)) => Ok((env.clone(), notice)),
@@ -387,6 +410,7 @@ pub fn run_with_context(
     };
 
     let auth_args = cli.auth;
+    let auth_flags = auth_args.to_auth_flags();
     let state_root = state_folder::state_root(env);
     let marshal_bin = env
         .get("GIT_MARSHAL_BIN")
@@ -426,16 +450,17 @@ pub fn run_with_context(
                             .to_owned(),
                 };
             }
-            let effective = match plan_files::load_plan(cwd, home, &plan_path) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_path) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             if show_config {
                 return CliOutput {
                     exit_code: 0,
@@ -445,7 +470,7 @@ pub fn run_with_context(
             }
             let (online_env, auth_notice) = if snapshot.is_none() {
                 let reason = format!("nix-flake-bump-cascade plan {}", effective.name());
-                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
                     Ok(pair) => pair,
                     Err(out) => return out,
                 }
@@ -533,19 +558,20 @@ pub fn run_with_context(
             pin_from,
             pins: pin_specs,
         } => {
-            let effective = match plan_files::load_plan(cwd, home, &plan_file) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             let (online_env, auth_notice) = if snapshot.is_none() || !dry_run {
                 let reason = format!("nix-flake-bump-cascade run {}", effective.name());
-                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
                     Ok(pair) => pair,
                     Err(out) => return out,
                 }
@@ -598,16 +624,17 @@ pub fn run_with_context(
             snapshot,
             json: as_json,
         } => {
-            let effective = match plan_files::load_plan(cwd, home, &plan_file) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             let snap = match read_snapshot(cwd, home, &snapshot) {
                 Ok(v) => v,
                 Err(err) => {
@@ -678,16 +705,17 @@ pub fn run_with_context(
             plan: plan_file,
             reason,
         } => {
-            let effective = match plan_files::load_plan(cwd, home, &plan_file) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             let files = state_folder::run_files(&state_root, effective.name());
             match journal::append(
                 &files.journal,
@@ -713,16 +741,17 @@ pub fn run_with_context(
             step,
             plan: plan_file,
         } => {
-            let effective = match plan_files::load_plan(cwd, home, &plan_file) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             let files = state_folder::run_files(&state_root, effective.name());
             match journal::append(
                 &files.journal,
@@ -750,19 +779,20 @@ pub fn run_with_context(
             pin_from,
             pins: pin_specs,
         } => {
-            let effective = match plan_files::load_plan(cwd, home, &plan_file) {
-                Ok(p) => p,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
-            };
+            let effective =
+                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
+                    Ok(p) => p,
+                    Err(errs) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        };
+                    }
+                };
             let (online_env, auth_notice) = if snapshot.is_none() {
                 let reason = format!("nix-flake-bump-cascade verify {}", effective.name());
-                match resolve_online_env(cwd, home, env, &auth_args, &reason) {
+                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
                     Ok(pair) => pair,
                     Err(out) => return out,
                 }
@@ -878,16 +908,17 @@ pub fn run_with_context(
             };
             let mut report = AuditReport::default();
             if let Some(ref pf) = plan_file {
-                let effective = match plan_files::load_plan(cwd, home, pf) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
+                let effective =
+                    match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, pf) {
+                        Ok(p) => p,
+                        Err(errs) => {
+                            return CliOutput {
+                                exit_code: 2,
+                                stdout: String::new(),
+                                stderr: format!("{}\n", errs.join("\n")),
+                            };
+                        }
+                    };
                 let manifest = effective.manifest();
                 let mut repos: Vec<(&String, &plan::RepoEntry)> = manifest.iter().collect();
                 repos.sort_by_key(|a| a.0.to_ascii_lowercase());
@@ -997,6 +1028,47 @@ pub fn run_with_context(
                 stderr: String::new(),
             }
         }
+        Command::Config { action } => match action {
+            ConfigAction::Show {
+                defaults,
+                plan: plan_file,
+            } => {
+                if defaults {
+                    if plan_file.is_some() {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr:
+                                "nix-flake-bump-cascade: config show --defaults takes no --plan\n"
+                                    .to_owned(),
+                        };
+                    }
+                    return CliOutput {
+                        exit_code: 0,
+                        stdout: plan_files::DEFAULTS_TEXT.to_owned(),
+                        stderr: String::new(),
+                    };
+                }
+                let effective = match plan_file {
+                    Some(ref pf) => {
+                        plan_files::load_plan_with_context(cwd, home, env, &auth_flags, pf)
+                    }
+                    None => plan_files::load_config(home, env, &auth_flags),
+                };
+                match effective {
+                    Ok(eff) => CliOutput {
+                        exit_code: 0,
+                        stdout: eff.show_config(),
+                        stderr: String::new(),
+                    },
+                    Err(errs) => CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    },
+                }
+            }
+        },
     }
 }
 

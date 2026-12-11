@@ -15,8 +15,10 @@ fn build_plan(repos: &[&str], extra_yaml: &str) -> EffectivePlan {
     let plan_layer = plan::read_layer("plan: /p/plan.yaml", &yaml, Some("/p/plan.yaml".to_owned()));
     let res = plan::effective_plan(EffectivePlanInput {
         defaults: plan_files::defaults_layer(),
+        user_config: None,
         plan: plan_layer,
         manifest: None,
+        extra_layers: Vec::new(),
         plan_path: "/p/plan.yaml".to_owned(),
         home: "/h".to_owned(),
     });
