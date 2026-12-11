@@ -8,3 +8,5 @@
 /.agents/skills/
 /.claude/skills/
 /.claude/settings.local.json
+
+/.envrc.local
