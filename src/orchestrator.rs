@@ -1,6 +1,6 @@
 //! Thin effectful shell that executes cascade steps, delegates PR creation and
 //! commit-mirrored body syncing to `git-marshal sync`, and delegates wave
-//! merging to `git-merge-train` (or the configured `merge.command`).
+//! merging to the configured `merge.command`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -150,8 +150,7 @@ pub fn write_merge_list(path: &Path, entries: &[(String, i64)]) -> Result<(), St
     fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// Renders and executes the plan's configured merge command (defaulting to
-/// `git-merge-train`).
+/// Renders and executes the plan's configured `merge.command` (`null` by default).
 pub fn run_merge_command(
     plan: &EffectivePlan,
     merge_list: &Path,

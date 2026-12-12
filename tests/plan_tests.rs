@@ -292,8 +292,9 @@ repositories:
         &env,
     );
     assert_eq!(cfg_out.exit_code, 0, "stderr: {}", cfg_out.stderr);
-    assert!(cfg_out.stdout.contains("name: spring  # plan:"));
-    assert!(cfg_out.stdout.contains("git-merge-train"));
+    assert!(cfg_out.stdout.contains("name: spring"));
+    assert!(cfg_out.stdout.contains("command: null"));
+    assert!(!cfg_out.stdout.contains("git-merge-train"));
 
     let snap_path = Path::new(cwd)
         .join("test/resources/snapshot-example.json")

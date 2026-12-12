@@ -1,4 +1,5 @@
-auth:
+plugins:
   secretspec:
     file: ~/user.toml
-    profile: user-prof
+    profiles:
+      standard: user-prof

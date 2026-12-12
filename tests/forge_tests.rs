@@ -199,10 +199,33 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
         ),
     ]);
 
-    // 1. `plan` without `--snapshot`
+    // 1. `plan` without `--snapshot` and without credentials fails closed unless `[none]` is set
+    let unauth_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "plan".to_owned(),
+            "--plan".to_owned(),
+            plan_path.to_string_lossy().into_owned(),
+        ],
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+    );
+    assert_eq!(unauth_out.exit_code, 1, "stderr: {}", unauth_out.stderr);
+    assert!(
+        unauth_out.stderr.contains("no provider can serve"),
+        "stderr: {}",
+        unauth_out.stderr
+    );
+
+    // 2. `plan` without `--snapshot` with explicit `[none]`
     let plan_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
+            "--set".to_owned(),
+            "capabilities.child-credentials=[none]".to_owned(),
+            "--set".to_owned(),
+            "capabilities.nix-access-token=[none]".to_owned(),
             "plan".to_owned(),
             "--plan".to_owned(),
             plan_path.to_string_lossy().into_owned(),
@@ -214,10 +237,14 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     assert_eq!(plan_out.exit_code, 0, "stderr: {}", plan_out.stderr);
     assert!(plan_out.stdout.contains("octo/consumer~1"));
 
-    // 2. `run --dry-run` without `--snapshot`
+    // 3. `run --dry-run` without `--snapshot` with explicit `[none]`
     let run_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
+            "--set".to_owned(),
+            "capabilities.child-credentials=[none]".to_owned(),
+            "--set".to_owned(),
+            "capabilities.nix-access-token=[none]".to_owned(),
             "run".to_owned(),
             "--plan".to_owned(),
             plan_path.to_string_lossy().into_owned(),
@@ -230,10 +257,14 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     assert_eq!(run_out.exit_code, 0, "stderr: {}", run_out.stderr);
     assert!(run_out.stdout.contains("octo/consumer~1"));
 
-    // 3. `verify` without `--snapshot` exits 1 when behind
+    // 4. `verify` without `--snapshot` exits 1 when behind
     let verify_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
+            "--set".to_owned(),
+            "capabilities.child-credentials=[none]".to_owned(),
+            "--set".to_owned(),
+            "capabilities.nix-access-token=[none]".to_owned(),
             "verify".to_owned(),
             "--plan".to_owned(),
             plan_path.to_string_lossy().into_owned(),
@@ -245,7 +276,7 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     assert_eq!(verify_out.exit_code, 1, "stderr: {}", verify_out.stderr);
     assert!(verify_out.stdout.contains("octo/consumer~1"));
 
-    // 4. Failing `gh` exits 1 with clear runtime error
+    // 5. Failing `gh` exits 1 with clear runtime error
     let failing_gh = bin_dir.join("gh-fail");
     write_executable(
         &failing_gh,
@@ -258,6 +289,10 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     let fail_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
+            "--set".to_owned(),
+            "capabilities.child-credentials=[none]".to_owned(),
+            "--set".to_owned(),
+            "capabilities.nix-access-token=[none]".to_owned(),
             "plan".to_owned(),
             "--plan".to_owned(),
             plan_path.to_string_lossy().into_owned(),

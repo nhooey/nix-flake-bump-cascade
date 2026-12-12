@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
+use cli_auth_traits::AuthError;
 use serde_json::{Value, json};
 
-use crate::auth::{self, AuthError, AuthFlags};
+use crate::auth::{self, AuthConfig, ProcessEffects};
 use crate::convergence::{self, AuditReport, PinMap};
 use crate::forge;
 use crate::journal;
@@ -27,33 +29,14 @@ pub struct CliOutput {
 }
 
 #[derive(Debug, Clone, Default, Args)]
-struct SecretSpecArgs {
-    /// Path to a SecretSpec TOML file used when GH_TOKEN/GITHUB_TOKEN is unset
-    /// (pass `""` to unset).
-    #[arg(long, global = true)]
-    secretspec_file: Option<String>,
+struct GlobalArgs {
+    /// Override a configuration key (`key.path=yaml_value`), repeatable.
+    #[arg(long = "set", global = true)]
+    set: Vec<String>,
 
-    /// SecretSpec profile to read when falling back to SecretSpec.
-    #[arg(long, global = true)]
-    secretspec_profile: Option<String>,
-
-    /// SecretSpec secret key name to read (defaults to GITHUB_TOKEN).
-    #[arg(long, global = true)]
-    secretspec_secret: Option<String>,
-
-    /// Suppress the SecretSpec transparency notice on stderr.
+    /// Suppress auth transparency notices on stderr.
     #[arg(long, global = true)]
     quiet: bool,
-}
-
-impl SecretSpecArgs {
-    fn to_auth_flags(&self) -> AuthFlags {
-        AuthFlags {
-            secretspec_file: self.secretspec_file.as_deref().map(PathBuf::from),
-            secretspec_profile: self.secretspec_profile.clone(),
-            secretspec_secret: self.secretspec_secret.clone(),
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -64,7 +47,7 @@ impl SecretSpecArgs {
 )]
 struct Cli {
     #[command(flatten)]
-    auth: SecretSpecArgs,
+    global: GlobalArgs,
 
     #[command(subcommand)]
     command: Command,
@@ -113,7 +96,7 @@ enum Command {
         #[arg(long)]
         snapshot: Option<String>,
 
-        /// Hand ready opened pull requests to the configured merge command (`git-merge-train` by default).
+        /// Hand ready opened pull requests to the configured `merge.command`.
         #[arg(long)]
         merge: bool,
 
@@ -225,17 +208,30 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ConfigAction {
-    /// Print the effective merged configuration with per-key provenance
-    /// comments, or the shipped defaults file when `--defaults` is given.
+    /// Print the effective merged YAML configuration.
     Show {
-        /// Print the shipped defaults file verbatim.
+        /// Optional path to an explicit user YAML config file (overrides XDG default).
         #[arg(long)]
-        defaults: bool,
+        config: Option<String>,
 
         /// Optional path to a YAML plan file to merge over user config.
         #[arg(long)]
         plan: Option<String>,
     },
+
+    /// Validate the effective YAML configuration and exit 0 on success or 2 on error.
+    Check {
+        /// Optional path to an explicit user YAML config file (overrides XDG default).
+        #[arg(long)]
+        config: Option<String>,
+
+        /// Optional path to a YAML plan file to validate alongside user config.
+        #[arg(long)]
+        plan: Option<String>,
+    },
+
+    /// Print the shipped default YAML configuration verbatim.
+    PrintDefault,
 }
 
 fn load_pin_map(
@@ -298,25 +294,37 @@ impl SnapshotError {
     }
 }
 
-fn resolve_online_env(
+fn resolve_explicit_config(
+    cwd: &str,
+    home: &str,
+    raw: Option<&str>,
+) -> Result<Option<PathBuf>, CliOutput> {
+    let Some(path) = raw else {
+        return Ok(None);
+    };
+    let Some(abs) = plan::absolute_path(cwd, home, path) else {
+        return Err(CliOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: format!("config: \"{path}\" isn't a path\n"),
+        });
+    };
+    Ok(Some(PathBuf::from(abs)))
+}
+
+fn resolve_online_env<W: Write>(
     cwd: &str,
     home: &str,
     env: &BTreeMap<String, String>,
-    effective: &plan::EffectivePlan,
+    auth_config: &AuthConfig,
     quiet: bool,
     reason: &str,
-) -> Result<(BTreeMap<String, String>, String), CliOutput> {
-    match auth::resolve_optional_github_token_with_plan(
-        Path::new(cwd),
-        home,
-        env,
-        effective,
-        reason,
-        quiet,
-    ) {
-        Ok((Some(token), notice)) => Ok((auth::child_env_with_token(env, &token), notice)),
-        Ok((None, notice)) => Ok((env.clone(), notice)),
-        Err(err @ AuthError::InvalidConfig { .. }) => Err(CliOutput {
+    notice_sink: &mut W,
+) -> Result<BTreeMap<String, String>, CliOutput> {
+    let mut fx = ProcessEffects::new(env.clone(), quiet, notice_sink);
+    match auth::resolve_online_env(auth_config, Path::new(cwd), home, env, reason, &mut fx) {
+        Ok(resolved) => Ok(resolved),
+        Err(err @ AuthError::InvalidConfig(_)) => Err(CliOutput {
             exit_code: 2,
             stdout: String::new(),
             stderr: format!("{err}\n"),
@@ -326,14 +334,6 @@ fn resolve_online_env(
             stdout: String::new(),
             stderr: format!("{err}\n"),
         }),
-    }
-}
-
-fn prepend_notice(notice: &str, stderr: String) -> String {
-    if notice.is_empty() {
-        stderr
-    } else {
-        format!("{notice}{stderr}")
     }
 }
 
@@ -382,6 +382,22 @@ pub fn run_with_context(
     home: &str,
     env: &BTreeMap<String, String>,
 ) -> CliOutput {
+    let mut captured_notices: Vec<u8> = Vec::new();
+    let mut out = run_with_notice_sink(args, cwd, home, env, &mut captured_notices);
+    let notice_text = String::from_utf8_lossy(&captured_notices);
+    if !notice_text.is_empty() {
+        out.stderr = format!("{notice_text}{}", out.stderr);
+    }
+    out
+}
+
+fn run_with_notice_sink<W: Write>(
+    args: &[String],
+    cwd: &str,
+    home: &str,
+    env: &BTreeMap<String, String>,
+    notice_sink: &mut W,
+) -> CliOutput {
     let cli = match Cli::try_parse_from(args) {
         Ok(c) => c,
         Err(err) => {
@@ -409,8 +425,7 @@ pub fn run_with_context(
         }
     };
 
-    let auth_args = cli.auth;
-    let auth_flags = auth_args.to_auth_flags();
+    let global = cli.global;
     let state_root = state_folder::state_root(env);
     let marshal_bin = env
         .get("GIT_MARSHAL_BIN")
@@ -450,17 +465,23 @@ pub fn run_with_context(
                             .to_owned(),
                 };
             }
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_path) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
+            let (effective, auth_config) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_path,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
             if show_config {
                 return CliOutput {
                     exit_code: 0,
@@ -468,14 +489,22 @@ pub fn run_with_context(
                     stderr: String::new(),
                 };
             }
-            let (online_env, auth_notice) = if snapshot.is_none() {
+            let online_env = if snapshot.is_none() {
                 let reason = format!("nix-flake-bump-cascade plan {}", effective.name());
-                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
-                    Ok(pair) => pair,
+                match resolve_online_env(
+                    cwd,
+                    home,
+                    env,
+                    &auth_config,
+                    global.quiet,
+                    &reason,
+                    notice_sink,
+                ) {
+                    Ok(resolved) => resolved,
                     Err(out) => return out,
                 }
             } else {
-                (env.clone(), String::new())
+                env.clone()
             };
             let snap = match load_or_fetch_snapshot(
                 cwd,
@@ -485,18 +514,14 @@ pub fn run_with_context(
                 snapshot.as_deref(),
             ) {
                 Ok(v) => v,
-                Err(err) => {
-                    let mut out = err.into_output();
-                    out.stderr = prepend_notice(&auth_notice, out.stderr);
-                    return out;
-                }
+                Err(err) => return err.into_output(),
             };
             let probs = steps::snapshot_problems(&snap);
             if !probs.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(&auth_notice, format!("{}\n", probs.join("\n"))),
+                    stderr: format!("{}\n", probs.join("\n")),
                 };
             }
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
@@ -505,7 +530,7 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
+                        stderr: format!("{err}\n"),
                     };
                 }
             };
@@ -514,17 +539,14 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(
-                        &auth_notice,
-                        format!("{}\n", derivation.errors.join("\n")),
-                    ),
+                    stderr: format!("{}\n", derivation.errors.join("\n")),
                 };
             }
             if !derivation.cycles.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(&auth_notice, steps::show_cycles(&derivation.cycles)),
+                    stderr: steps::show_cycles(&derivation.cycles),
                 };
             }
             let branch_errs = check_step_branches_formatted(&effective, &derivation);
@@ -532,7 +554,7 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 2,
                     stdout: String::new(),
-                    stderr: prepend_notice(&auth_notice, format!("{}\n", branch_errs.join("\n"))),
+                    stderr: format!("{}\n", branch_errs.join("\n")),
                 };
             }
             let out = if as_json {
@@ -547,7 +569,7 @@ pub fn run_with_context(
             CliOutput {
                 exit_code: 0,
                 stdout: out,
-                stderr: auth_notice,
+                stderr: String::new(),
             }
         }
         Command::Run {
@@ -558,25 +580,39 @@ pub fn run_with_context(
             pin_from,
             pins: pin_specs,
         } => {
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
-            let (online_env, auth_notice) = if snapshot.is_none() || !dry_run {
+            let (effective, auth_config) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
+            let online_env = if snapshot.is_none() || !dry_run {
                 let reason = format!("nix-flake-bump-cascade run {}", effective.name());
-                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
-                    Ok(pair) => pair,
+                match resolve_online_env(
+                    cwd,
+                    home,
+                    env,
+                    &auth_config,
+                    global.quiet,
+                    &reason,
+                    notice_sink,
+                ) {
+                    Ok(resolved) => resolved,
                     Err(out) => return out,
                 }
             } else {
-                (env.clone(), String::new())
+                env.clone()
             };
             let snap = match load_or_fetch_snapshot(
                 cwd,
@@ -586,11 +622,7 @@ pub fn run_with_context(
                 snapshot.as_deref(),
             ) {
                 Ok(v) => v,
-                Err(err) => {
-                    let mut out = err.into_output();
-                    out.stderr = prepend_notice(&auth_notice, out.stderr);
-                    return out;
-                }
+                Err(err) => return err.into_output(),
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
@@ -598,7 +630,7 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
+                        stderr: format!("{err}\n"),
                     };
                 }
             };
@@ -616,7 +648,7 @@ pub fn run_with_context(
             CliOutput {
                 exit_code: outcome.exit_code,
                 stdout: outcome.stdout,
-                stderr: prepend_notice(&auth_notice, outcome.stderr),
+                stderr: outcome.stderr,
             }
         }
         Command::Status {
@@ -624,17 +656,23 @@ pub fn run_with_context(
             snapshot,
             json: as_json,
         } => {
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
+            let (effective, _) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
             let snap = match read_snapshot(cwd, home, &snapshot) {
                 Ok(v) => v,
                 Err(err) => {
@@ -705,17 +743,23 @@ pub fn run_with_context(
             plan: plan_file,
             reason,
         } => {
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
+            let (effective, _) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
             let files = state_folder::run_files(&state_root, effective.name());
             mutate_step_journal(
                 &files,
@@ -735,17 +779,23 @@ pub fn run_with_context(
             step,
             plan: plan_file,
         } => {
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
+            let (effective, _) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
             let files = state_folder::run_files(&state_root, effective.name());
             mutate_step_journal(
                 &files,
@@ -767,25 +817,39 @@ pub fn run_with_context(
             pin_from,
             pins: pin_specs,
         } => {
-            let effective =
-                match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, &plan_file) {
-                    Ok(p) => p,
-                    Err(errs) => {
-                        return CliOutput {
-                            exit_code: 2,
-                            stdout: String::new(),
-                            stderr: format!("{}\n", errs.join("\n")),
-                        };
-                    }
-                };
-            let (online_env, auth_notice) = if snapshot.is_none() {
+            let (effective, auth_config) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
+            let online_env = if snapshot.is_none() {
                 let reason = format!("nix-flake-bump-cascade verify {}", effective.name());
-                match resolve_online_env(cwd, home, env, &effective, auth_args.quiet, &reason) {
-                    Ok(pair) => pair,
+                match resolve_online_env(
+                    cwd,
+                    home,
+                    env,
+                    &auth_config,
+                    global.quiet,
+                    &reason,
+                    notice_sink,
+                ) {
+                    Ok(resolved) => resolved,
                     Err(out) => return out,
                 }
             } else {
-                (env.clone(), String::new())
+                env.clone()
             };
             let snap = match load_or_fetch_snapshot(
                 cwd,
@@ -795,11 +859,7 @@ pub fn run_with_context(
                 snapshot.as_deref(),
             ) {
                 Ok(v) => v,
-                Err(err) => {
-                    let mut out = err.into_output();
-                    out.stderr = prepend_notice(&auth_notice, out.stderr);
-                    return out;
-                }
+                Err(err) => return err.into_output(),
             };
             let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
@@ -807,7 +867,7 @@ pub fn run_with_context(
                     return CliOutput {
                         exit_code: 2,
                         stdout: String::new(),
-                        stderr: prepend_notice(&auth_notice, format!("{err}\n")),
+                        stderr: format!("{err}\n"),
                     };
                 }
             };
@@ -816,7 +876,7 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(&auth_notice, format!("{}\n", probs.join("\n"))),
+                    stderr: format!("{}\n", probs.join("\n")),
                 };
             }
             let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
@@ -824,17 +884,14 @@ pub fn run_with_context(
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(
-                        &auth_notice,
-                        format!("{}\n", derivation.errors.join("\n")),
-                    ),
+                    stderr: format!("{}\n", derivation.errors.join("\n")),
                 };
             }
             if !derivation.cycles.is_empty() {
                 return CliOutput {
                     exit_code: 1,
                     stdout: String::new(),
-                    stderr: prepend_notice(&auth_notice, steps::show_cycles(&derivation.cycles)),
+                    stderr: steps::show_cycles(&derivation.cycles),
                 };
             }
             if derivation.steps.is_empty() {
@@ -846,7 +903,7 @@ pub fn run_with_context(
                 CliOutput {
                     exit_code: 0,
                     stdout: out,
-                    stderr: auth_notice,
+                    stderr: String::new(),
                 }
             } else {
                 let out = if as_json {
@@ -864,7 +921,7 @@ pub fn run_with_context(
                 CliOutput {
                     exit_code: 1,
                     stdout: out,
-                    stderr: auth_notice,
+                    stderr: String::new(),
                 }
             }
         }
@@ -896,9 +953,9 @@ pub fn run_with_context(
             };
             let mut report = AuditReport::default();
             if let Some(ref pf) = plan_file {
-                let effective =
-                    match plan_files::load_plan_with_context(cwd, home, env, &auth_flags, pf) {
-                        Ok(p) => p,
+                let (effective, _) =
+                    match plan_files::load_plan_with_auth(cwd, home, env, None, &global.set, pf) {
+                        Ok(pair) => pair,
                         Err(errs) => {
                             return CliOutput {
                                 exit_code: 2,
@@ -1017,36 +1074,95 @@ pub fn run_with_context(
             }
         }
         Command::Config { action } => match action {
+            ConfigAction::PrintDefault => CliOutput {
+                exit_code: 0,
+                stdout: plan_files::DEFAULTS_TEXT.to_owned(),
+                stderr: String::new(),
+            },
             ConfigAction::Show {
-                defaults,
+                config,
                 plan: plan_file,
             } => {
-                if defaults {
-                    if plan_file.is_some() {
-                        return CliOutput {
+                let explicit_cfg = match resolve_explicit_config(cwd, home, config.as_deref()) {
+                    Ok(p) => p,
+                    Err(out) => return out,
+                };
+                match plan_file {
+                    Some(ref pf) => match plan_files::load_plan_with_auth(
+                        cwd,
+                        home,
+                        env,
+                        explicit_cfg.as_deref(),
+                        &global.set,
+                        pf,
+                    ) {
+                        Ok((eff, _)) => CliOutput {
+                            exit_code: 0,
+                            stdout: eff.show_config(),
+                            stderr: String::new(),
+                        },
+                        Err(errs) => CliOutput {
                             exit_code: 2,
                             stdout: String::new(),
-                            stderr:
-                                "nix-flake-bump-cascade: config show --defaults takes no --plan\n"
-                                    .to_owned(),
-                        };
-                    }
-                    return CliOutput {
-                        exit_code: 0,
-                        stdout: plan_files::DEFAULTS_TEXT.to_owned(),
-                        stderr: String::new(),
-                    };
+                            stderr: format!("{}\n", errs.join("\n")),
+                        },
+                    },
+                    None => match plan_files::load_auth_config(
+                        home,
+                        env,
+                        explicit_cfg.as_deref(),
+                        &global.set,
+                    ) {
+                        Ok(auth_cfg) => match serde_yaml_ng::to_string(&auth_cfg) {
+                            Ok(yaml) => CliOutput {
+                                exit_code: 0,
+                                stdout: yaml,
+                                stderr: String::new(),
+                            },
+                            Err(err) => CliOutput {
+                                exit_code: 1,
+                                stdout: String::new(),
+                                stderr: format!("{err}\n"),
+                            },
+                        },
+                        Err(errs) => CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("{}\n", errs.join("\n")),
+                        },
+                    },
                 }
-                let effective = match plan_file {
-                    Some(ref pf) => {
-                        plan_files::load_plan_with_context(cwd, home, env, &auth_flags, pf)
-                    }
-                    None => plan_files::load_config(home, env, &auth_flags),
+            }
+            ConfigAction::Check {
+                config,
+                plan: plan_file,
+            } => {
+                let explicit_cfg = match resolve_explicit_config(cwd, home, config.as_deref()) {
+                    Ok(p) => p,
+                    Err(out) => return out,
                 };
-                match effective {
-                    Ok(eff) => CliOutput {
+                let result = match plan_file {
+                    Some(ref pf) => plan_files::load_plan_with_auth(
+                        cwd,
+                        home,
+                        env,
+                        explicit_cfg.as_deref(),
+                        &global.set,
+                        pf,
+                    )
+                    .map(|_| ()),
+                    None => plan_files::load_auth_config(
+                        home,
+                        env,
+                        explicit_cfg.as_deref(),
+                        &global.set,
+                    )
+                    .map(|_| ()),
+                };
+                match result {
+                    Ok(()) => CliOutput {
                         exit_code: 0,
-                        stdout: eff.show_config(),
+                        stdout: String::new(),
                         stderr: String::new(),
                     },
                     Err(errs) => CliOutput {
@@ -1153,7 +1269,8 @@ pub fn run() -> i32 {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
     let env: BTreeMap<String, String> = std::env::vars().collect();
 
-    let output = run_with_context(&args, &cwd, &home, &env);
+    let mut stderr = std::io::stderr();
+    let output = run_with_notice_sink(&args, &cwd, &home, &env, &mut stderr);
     if !output.stdout.is_empty() {
         print!("{}", output.stdout);
     }

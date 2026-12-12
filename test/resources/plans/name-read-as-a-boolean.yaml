@@ -1,5 +1,5 @@
 # A name YAML reads as the boolean false, unquoted.
-name: no
+name: false
 repositories:
   octo/widgets:
     checkout: /src/widgets

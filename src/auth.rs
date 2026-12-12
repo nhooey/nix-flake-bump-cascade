@@ -1,1398 +1,733 @@
-//! Pure 4-layer SecretSpec GitHub token resolution planner, `NIX_CONFIG`
-//! `access-tokens` helper, and thin `secretspec` subprocess edge.
+//! Authentication plugin wiring built on `cli-plugin-config`, `cli-auth-traits`,
+//! `cli-plugin-env`, and `cli-plugin-secretspec`.
 //!
-//! Resolves a GitHub token across four explicit layers:
-//! 1. Environment variables (`GH_TOKEN`, then `GITHUB_TOKEN`).
-//! 2. CLI flags (`--secretspec-file`, `--secretspec-profile`, `--secretspec-secret`).
-//! 3. Configuration layers: shipped defaults (`defaults.yaml`), user YAML
-//!    (`${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml`),
-//!    plan YAML (`auth.secretspec`), and environment overrides
-//!    (`NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_*`, falling back to
-//!    `GIT_MARSHAL_AUTH_SECRETSPEC_*`).
-//! 4. Auto-discovery (`<project-dir>/secretspec.toml` when `[profiles.<profile>]`
-//!    declares the requested secret, then
-//!    `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`).
-//!
-//! Offline subcommands never call into this module.
+//! Loads pure YAML configuration (`$XDG_CONFIG_HOME/nix-flake-bump-cascade/config.yaml`)
+//! with top-level `plugins:` and `capabilities:`, enforces the plan-file trust boundary,
+//! requires explicit `[none]` for anonymous runs, flushes transparency notices to stderr
+//! immediately before invoking `secretspec`, strips `GH_TOKEN` when injecting `GITHUB_TOKEN`,
+//! and routes `NIX_CONFIG` `access-tokens` merging through `cli-auth-traits`.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use thiserror::Error;
+use cli_auth_traits::{
+    AuthEnv, AuthError, AuthPreflight, AuthRequest, Capability, Chain, ChildCredentials,
+    CommandSpec, Effects, EnvDelta, NixAccessToken, NonePlugin, Plan, Probe, ProviderId, Reason,
+    Scope, nix_env,
+};
+use cli_plugin_config::{ConfigError, LoadSpec, Loaded, NamedYaml, load_from};
+use cli_plugin_env::{EnvPlugin, EnvPluginConfig};
+use cli_plugin_secretspec::{SecretSpecPlugin, SecretSpecPluginConfig};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
 
-use crate::plan::{self, EffectiveConfigInput, EffectivePlan, Layer, YamlValue};
-use crate::plan_files;
+/// Application identifier for XDG paths and `NIX_FLAKE_BUMP_CASCADE__*` env overrides.
+pub const APP_NAME: &str = "nix-flake-bump-cascade";
 
-/// CLI flag overrides for SecretSpec token resolution.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AuthFlags {
-    pub secretspec_file: Option<PathBuf>,
-    pub secretspec_profile: Option<String>,
-    pub secretspec_secret: Option<String>,
+/// Default `plugins:` and `capabilities:` YAML matching `resources/nix-flake-bump-cascade/defaults.yaml`.
+pub const AUTH_DEFAULTS_YAML: &str = r#"plugins:
+  env:
+    variables: [GH_TOKEN, GITHUB_TOKEN]
+    scopes: [standard]
+    reject-values: [credentinel-placeholder]
+  secretspec:
+    file: null
+    secret: GITHUB_TOKEN
+    profiles:
+      standard: default
+      merge: pull-request-merge
+    elevation: get
+capabilities:
+  child-credentials: [env, secretspec]
+  nix-access-token: [env, secretspec]
+  preflight: [secretspec]
+"#;
+
+/// Configured authentication plugins under top-level `plugins:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CascadePluginsConfig {
+    /// Scope-limited environment token plugin (`plugins.env`).
+    #[serde(default)]
+    pub env: Option<EnvPluginConfig>,
+    /// SecretSpec CLI plugin (`plugins.secretspec`).
+    #[serde(default)]
+    pub secretspec: Option<SecretSpecPluginConfig>,
 }
 
-/// Where a SecretSpec file path originated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthSource {
-    CliFlag,
-    EnvVar,
-    PlanConfig,
-    UserConfig,
-    ProjectAutoDiscovery,
-    UserAutoDiscovery,
+/// Ordered plugin chains under top-level `capabilities:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CascadeCapabilitiesConfig {
+    /// Providers tried for child process credentials (`gh`, `git`, `git-marshal`, check commands).
+    pub child_credentials: Vec<String>,
+    /// Providers tried for Nix flake fetcher access tokens (`NIX_CONFIG`).
+    pub nix_access_token: Vec<String>,
+    /// Providers run for read-only auth preflight checks.
+    pub preflight: Vec<String>,
 }
 
-/// Configuration layer in strict precedence order (lowest to highest).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ConfigLayer {
-    Defaults,
-    User,
-    Plan,
-    Env,
-    Cli,
+/// Validated top-level authentication configuration (`plugins:` and `capabilities:`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct AuthConfig {
+    pub plugins: CascadePluginsConfig,
+    pub capabilities: CascadeCapabilitiesConfig,
 }
 
-/// Provenance of a single effective configuration value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigProvenance {
-    pub layer: ConfigLayer,
-    /// Source file path when `layer` is [`ConfigLayer::User`] or
-    /// [`ConfigLayer::Plan`].
-    pub source_path: Option<PathBuf>,
-}
+impl AuthConfig {
+    /// Validates semantic constraints across `plugins` and `capabilities`.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
 
-impl ConfigProvenance {
-    #[must_use]
-    pub const fn defaults() -> Self {
-        Self {
-            layer: ConfigLayer::Defaults,
-            source_path: None,
+        if let Some(env_cfg) = &self.plugins.env {
+            if env_cfg.variables.is_empty() {
+                errors.push("plugins.env.variables must not be empty".to_owned());
+            }
+            for (idx, var) in env_cfg.variables.iter().enumerate() {
+                if var.trim().is_empty() {
+                    errors.push(format!("plugins.env.variables[{idx}] must not be empty"));
+                }
+            }
         }
-    }
 
-    #[must_use]
-    pub fn from_file(layer: ConfigLayer, path: &Path) -> Self {
-        Self {
-            layer,
-            source_path: Some(path.to_path_buf()),
+        if let Some(ss_cfg) = &self.plugins.secretspec {
+            if let Some(file) = &ss_cfg.file {
+                let trimmed = file.trim();
+                if trimmed.contains('\0') {
+                    errors.push("plugins.secretspec.file must not contain NUL bytes".to_owned());
+                } else if !trimmed.is_empty()
+                    && !trimmed.starts_with('/')
+                    && !trimmed.starts_with("~/")
+                {
+                    errors.push(format!(
+                        "plugins.secretspec.file must be an absolute path or start with \"~/\", got {file:?}"
+                    ));
+                }
+            }
+            if ss_cfg.secret.trim().is_empty() {
+                errors.push("plugins.secretspec.secret must not be empty".to_owned());
+            }
+            if ss_cfg.profiles.standard.trim().is_empty() {
+                errors.push("plugins.secretspec.profiles.standard must not be empty".to_owned());
+            }
+            if ss_cfg.profiles.merge.trim().is_empty() {
+                errors.push("plugins.secretspec.profiles.merge must not be empty".to_owned());
+            }
         }
-    }
 
-    #[must_use]
-    pub const fn env() -> Self {
-        Self {
-            layer: ConfigLayer::Env,
-            source_path: None,
-        }
-    }
+        self.validate_capability_list(
+            "child-credentials",
+            &self.capabilities.child_credentials,
+            &mut errors,
+        );
+        self.validate_capability_list(
+            "nix-access-token",
+            &self.capabilities.nix_access_token,
+            &mut errors,
+        );
+        self.validate_capability_list("preflight", &self.capabilities.preflight, &mut errors);
 
-    #[must_use]
-    pub const fn cli() -> Self {
-        Self {
-            layer: ConfigLayer::Cli,
-            source_path: None,
-        }
-    }
-
-    fn from_origin(origin: Option<&str>) -> Self {
-        let Some(src) = origin else {
-            return Self::defaults();
-        };
-        if let Some(rest) = src.strip_prefix("user: ") {
-            Self::from_file(ConfigLayer::User, Path::new(rest))
-        } else if let Some(rest) = src.strip_prefix("plan: ") {
-            Self::from_file(ConfigLayer::Plan, Path::new(rest))
-        } else if src.starts_with("env: ") {
-            Self::env()
-        } else if src.starts_with("cli: ") {
-            Self::cli()
+        if errors.is_empty() {
+            Ok(())
         } else {
-            Self::defaults()
+            Err(errors)
         }
     }
-}
 
-/// A configuration value paired with the layer that supplied it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourcedValue<T> {
-    pub value: T,
-    pub provenance: ConfigProvenance,
-}
-
-/// Environment-variable overrides for `auth.secretspec` configuration keys.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConfigEnvOverrides {
-    pub file: Option<String>,
-    pub profile: Option<String>,
-    pub secret: Option<String>,
-}
-
-/// Snapshot of raw configuration inputs across all non-default layers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConfigInputs {
-    pub home_dir: Option<PathBuf>,
-    pub xdg_config_home: Option<PathBuf>,
-    pub user_config: Option<(PathBuf, String)>,
-    pub plan_config: Option<(PathBuf, String)>,
-    pub env: ConfigEnvOverrides,
-}
-
-/// Effective SecretSpec configuration merged across defaults, user YAML,
-/// plan YAML, environment variables, and CLI flags, with per-key provenance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveConfig {
-    pub file: SourcedValue<Option<PathBuf>>,
-    pub profile: SourcedValue<String>,
-    pub secret: SourcedValue<String>,
-}
-
-/// Pure, inspectable authentication plan produced before touching any subprocess.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthPlan {
-    EnvVar {
-        name: &'static str,
-    },
-    SecretSpec {
-        file: PathBuf,
-        profile: String,
-        secret: String,
-        reason: String,
-        source: AuthSource,
-    },
-    Missing,
-}
-
-/// Snapshot of environment variables and probed configuration files passed into
-/// the pure planner.
-#[derive(Clone, Default)]
-pub struct AuthInputs {
-    pub gh_token: Option<String>,
-    pub github_token: Option<String>,
-    pub secretspec_reason_env: Option<String>,
-    pub home_dir: Option<PathBuf>,
-    pub xdg_config_home: Option<PathBuf>,
-    pub user_config: Option<(PathBuf, String)>,
-    pub plan_config: Option<(PathBuf, String)>,
-    pub config_env: ConfigEnvOverrides,
-    pub project_secretspec: Option<(PathBuf, String)>,
-    pub user_secretspec_path: Option<PathBuf>,
-}
-
-impl AuthInputs {
-    /// Extracts the configuration-only view of these inputs.
-    #[must_use]
-    pub fn config_inputs(&self) -> ConfigInputs {
-        ConfigInputs {
-            home_dir: self.home_dir.clone(),
-            xdg_config_home: self.xdg_config_home.clone(),
-            user_config: self.user_config.clone(),
-            plan_config: self.plan_config.clone(),
-            env: self.config_env.clone(),
+    fn validate_capability_list(&self, name: &str, list: &[String], errors: &mut Vec<String>) {
+        if list.is_empty() {
+            errors.push(format!(
+                "capabilities.{name}: must not be empty; use [none] for anonymous access"
+            ));
+            return;
         }
-    }
-}
-
-impl fmt::Debug for AuthInputs {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AuthInputs")
-            .field("gh_token", &self.gh_token.as_ref().map(|_| "<redacted>"))
-            .field(
-                "github_token",
-                &self.github_token.as_ref().map(|_| "<redacted>"),
-            )
-            .field("secretspec_reason_env", &self.secretspec_reason_env)
-            .field("home_dir", &self.home_dir)
-            .field("xdg_config_home", &self.xdg_config_home)
-            .field(
-                "user_config",
-                &self.user_config.as_ref().map(|(path, _)| path),
-            )
-            .field(
-                "plan_config",
-                &self.plan_config.as_ref().map(|(path, _)| path),
-            )
-            .field("config_env", &self.config_env)
-            .field(
-                "project_secretspec",
-                &self.project_secretspec.as_ref().map(|(path, _)| path),
-            )
-            .field("user_secretspec_path", &self.user_secretspec_path)
-            .finish()
-    }
-}
-
-/// Errors produced while planning or resolving a GitHub token.
-///
-/// Secret values are never stored in or formatted by any variant.
-#[derive(Debug, Error)]
-pub enum AuthError {
-    #[error("invalid auth config `{}`: {detail}", path.display())]
-    InvalidConfig { path: PathBuf, detail: String },
-
-    #[error("`secretspec` binary was not found on PATH")]
-    SecretSpecNotFound,
-
-    #[error(
-        "secretspec failed for {secret} (file={}, profile={profile}, exit={exit_display}){stderr_suffix}",
-        file.display(),
-        exit_display = exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string()),
-        stderr_suffix = if stderr.is_empty() { String::new() } else { format!(": {stderr}") }
-    )]
-    SecretSpecFailed {
-        file: PathBuf,
-        profile: String,
-        secret: String,
-        exit_code: Option<i32>,
-        stderr: String,
-    },
-
-    #[error("secretspec returned an empty value for {secret} (profile={profile})")]
-    EmptyToken { profile: String, secret: String },
-
-    #[error("failed to execute `secretspec`: {0}")]
-    SpawnFailed(String),
-}
-
-/// Returns `${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml`.
-#[must_use]
-pub fn user_config_path(
-    xdg_config_home: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    config_base_dir(xdg_config_home, home_dir)
-        .map(|base| base.join("nix-flake-bump-cascade").join("config.yaml"))
-}
-
-/// Returns `<project_dir>/secretspec.toml`.
-#[must_use]
-pub fn project_secretspec_path(project_dir: &Path) -> PathBuf {
-    project_dir.join("secretspec.toml")
-}
-
-/// Returns `${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml`.
-#[must_use]
-pub fn user_secretspec_path(
-    xdg_config_home: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    config_base_dir(xdg_config_home, home_dir)
-        .map(|base| base.join("secretspec").join("github.toml"))
-}
-
-fn config_base_dir(xdg_config_home: Option<&Path>, home_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(xdg) = xdg_config_home
-        && !xdg.as_os_str().is_empty()
-    {
-        return Some(xdg.to_path_buf());
-    }
-    home_dir
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".config"))
-}
-
-/// Expands a leading `~` or `~/` using `home_dir`.
-#[must_use]
-pub fn expand_tilde(path: &Path, home_dir: Option<&Path>) -> PathBuf {
-    let Some(home) = home_dir else {
-        return path.to_path_buf();
-    };
-    if path == Path::new("~") {
-        return home.to_path_buf();
-    }
-    if let Ok(rest) = path.strip_prefix("~") {
-        return home.join(rest);
-    }
-    path.to_path_buf()
-}
-
-/// Abbreviates a leading `home_dir` prefix to `~` for display.
-#[must_use]
-pub fn abbreviate_home(path: &Path, home_dir: Option<&Path>) -> String {
-    if let Some(home) = home_dir
-        && !home.as_os_str().is_empty()
-    {
-        if path == home {
-            return "~".to_owned();
-        }
-        if let Ok(rest) = path.strip_prefix(home) {
-            return format!("~/{}", rest.display());
-        }
-    }
-    path.display().to_string()
-}
-
-fn non_empty_str(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|trimmed| !trimmed.is_empty())
-}
-
-/// Extracts [`EffectiveConfig`] (with per-key layer provenance) from an already
-/// merged [`EffectivePlan`].
-#[must_use]
-pub fn effective_config_from_plan(effective: &EffectivePlan) -> EffectiveConfig {
-    EffectiveConfig {
-        file: SourcedValue {
-            value: effective.auth_secretspec_file(),
-            provenance: ConfigProvenance::from_origin(effective.origin_for(&[
-                "auth",
-                "secretspec",
-                "file",
-            ])),
-        },
-        profile: SourcedValue {
-            value: effective.auth_secretspec_profile().to_owned(),
-            provenance: ConfigProvenance::from_origin(effective.origin_for(&[
-                "auth",
-                "secretspec",
-                "profile",
-            ])),
-        },
-        secret: SourcedValue {
-            value: effective.auth_secretspec_secret().to_owned(),
-            provenance: ConfigProvenance::from_origin(effective.origin_for(&[
-                "auth",
-                "secretspec",
-                "secret",
-            ])),
-        },
-    }
-}
-
-/// Parses the shipped `defaults.yaml` into the base [`EffectiveConfig`].
-///
-/// # Errors
-///
-/// Returns [`AuthError::InvalidConfig`] if the embedded defaults fail to parse
-/// or validate.
-pub fn load_shipped_defaults() -> Result<EffectiveConfig, AuthError> {
-    resolve_effective_config(&ConfigInputs::default(), &AuthFlags::default())
-}
-
-fn single_auth_layer(source: &str, key: &str, value: &str) -> Layer {
-    Layer {
-        source: source.to_owned(),
-        path: None,
-        data: YamlValue::Map(BTreeMap::from([(
-            "auth".to_owned(),
-            YamlValue::Map(BTreeMap::from([(
-                "secretspec".to_owned(),
-                YamlValue::Map(BTreeMap::from([(
-                    key.to_owned(),
-                    YamlValue::Str(value.to_owned()),
-                )])),
-            )])),
-        )])),
-    }
-}
-
-/// Resolves the [`EffectiveConfig`] by merging layers in strict precedence
-/// order: shipped defaults (`defaults.yaml`) -> user YAML -> plan YAML ->
-/// environment variables -> CLI flags.
-///
-/// # Errors
-///
-/// Returns [`AuthError::InvalidConfig`] if any YAML file has syntax errors,
-/// unknown keys, wrong value types, or invalid empty values.
-pub fn resolve_effective_config(
-    inputs: &ConfigInputs,
-    flags: &AuthFlags,
-) -> Result<EffectiveConfig, AuthError> {
-    let user_layer = inputs.user_config.as_ref().map(|(path, text)| {
-        let path_str = path.to_string_lossy().into_owned();
-        plan::read_sparse_layer(&format!("user: {path_str}"), text, Some(path_str))
-    });
-
-    let mut extra_layers = Vec::new();
-    if let Some((path, text)) = &inputs.plan_config {
-        let path_str = path.to_string_lossy().into_owned();
-        let layer = plan::read_layer(&format!("plan: {path_str}"), text, Some(path_str)).map_err(
-            |detail| AuthError::InvalidConfig {
-                path: path.clone(),
-                detail,
-            },
-        )?;
-        extra_layers.push(layer);
-    }
-
-    if let Some(raw) = &inputs.env.file {
-        extra_layers.push(single_auth_layer(
-            "env: NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_FILE",
-            "file",
-            raw,
-        ));
-    }
-    if let Some(raw) = &inputs.env.profile {
-        extra_layers.push(single_auth_layer(
-            "env: NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE",
-            "profile",
-            raw,
-        ));
-    }
-    if let Some(raw) = &inputs.env.secret {
-        extra_layers.push(single_auth_layer(
-            "env: NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_SECRET",
-            "secret",
-            raw,
-        ));
-    }
-
-    if let Some(raw) = &flags.secretspec_file {
-        extra_layers.push(single_auth_layer(
-            "cli: --secretspec-file",
-            "file",
-            &raw.to_string_lossy(),
-        ));
-    }
-    if let Some(raw) = &flags.secretspec_profile {
-        extra_layers.push(single_auth_layer(
-            "cli: --secretspec-profile",
-            "profile",
-            raw,
-        ));
-    }
-    if let Some(raw) = &flags.secretspec_secret {
-        extra_layers.push(single_auth_layer("cli: --secretspec-secret", "secret", raw));
-    }
-
-    let home = inputs
-        .home_dir
-        .as_deref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let merged = plan::effective_config(EffectiveConfigInput {
-        defaults: plan_files::defaults_layer(),
-        user_config: user_layer,
-        extra_layers,
-        home,
-    })
-    .map_err(|errs| {
-        let first_path = inputs
-            .user_config
-            .as_ref()
-            .map(|(p, _)| p.clone())
-            .or_else(|| inputs.plan_config.as_ref().map(|(p, _)| p.clone()))
-            .unwrap_or_else(|| PathBuf::from("<config>"));
-        AuthError::InvalidConfig {
-            path: first_path,
-            detail: errs.join("\n"),
-        }
-    })?;
-
-    Ok(effective_config_from_plan(&merged))
-}
-
-// ---------------------------------------------------------------------------
-// Minimal TOML scanner for Layer 4 `secretspec.toml` auto-discovery
-// ---------------------------------------------------------------------------
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
-fn parse_double_quoted_segment(
-    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-) -> Result<String, String> {
-    let mut out = String::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Ok(out),
-            '\\' => {
-                let Some(esc) = chars.next() else {
-                    return Err("unterminated escape sequence".to_owned());
-                };
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => return Err(format!("unsupported escape sequence \\{other}")),
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    Err("unterminated double-quoted string".to_owned())
-}
-
-fn split_toml_key_path(raw: &str) -> Result<Vec<String>, String> {
-    let mut parts = Vec::new();
-    let mut chars = raw.trim().chars().peekable();
-    if chars.peek().is_none() {
-        return Err("empty key".to_owned());
-    }
-    while let Some(&ch) = chars.peek() {
-        if ch.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        let seg = if ch == '"' {
-            chars.next();
-            parse_double_quoted_segment(&mut chars)?
-        } else if ch == '\'' {
-            chars.next();
-            let mut s = String::new();
-            let mut closed = false;
-            for c in chars.by_ref() {
-                if c == '\'' {
-                    closed = true;
-                    break;
-                }
-                s.push(c);
-            }
-            if !closed {
-                return Err("unterminated single-quoted key".to_owned());
-            }
-            s
-        } else {
-            let mut s = String::new();
-            while let Some(&c) = chars.peek() {
-                if c == '.' || c.is_whitespace() {
-                    break;
-                }
-                if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-                    return Err(format!("invalid character {c:?} in bare key"));
-                }
-                s.push(c);
-                chars.next();
-            }
-            if s.is_empty() {
-                return Err("empty key segment".to_owned());
-            }
-            s
-        };
-        parts.push(seg);
-
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        match chars.peek() {
-            Some('.') => {
-                chars.next();
-                while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                    chars.next();
-                }
-                if chars.peek().is_none() {
-                    return Err("trailing dot in key".to_owned());
-                }
-            }
-            None => break,
-            Some(other) => {
-                return Err(format!("unexpected character {other:?} in key"));
-            }
-        }
-    }
-    Ok(parts)
-}
-
-fn split_key_value_line(line: &str) -> Option<(&str, &str)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '=' => return Some((&line[..idx], &line[idx + 1..])),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// Returns `true` when `toml_text` declares `secret` under `[profiles.<profile>]`.
-#[must_use]
-pub fn secretspec_declares_secret(toml_text: &str, profile: &str, secret: &str) -> bool {
-    let mut current_section: Vec<String> = Vec::new();
-    for raw_line in toml_text.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            if rest.starts_with('[') {
+        let mut seen = BTreeSet::new();
+        for plugin_id in list {
+            if !seen.insert(plugin_id.as_str()) {
+                errors.push(format!(
+                    "capabilities.{name}: duplicate plugin {plugin_id:?}"
+                ));
                 continue;
             }
-            let Some(header) = rest.strip_suffix(']') else {
-                return false;
-            };
-            let Ok(parts) = split_toml_key_path(header) else {
-                return false;
-            };
-            if parts.len() >= 3
-                && parts[0] == "profiles"
-                && parts[1] == profile
-                && parts[2] == secret
-            {
-                return true;
-            }
-            current_section = parts;
-            continue;
-        }
-        if let Some((lhs, _)) = split_key_value_line(line)
-            && let Ok(key_parts) = split_toml_key_path(lhs)
-        {
-            let mut full_path = current_section.clone();
-            full_path.extend(key_parts);
-            if full_path.len() >= 3
-                && full_path[0] == "profiles"
-                && full_path[1] == profile
-                && full_path[2] == secret
-            {
-                return true;
+            match plugin_id.as_str() {
+                "env" => {
+                    if self.plugins.env.is_none() {
+                        errors.push(format!(
+                            "capabilities.{name}: plugin \"env\" is not configured (removed via null)"
+                        ));
+                    }
+                }
+                "secretspec" => {
+                    if self.plugins.secretspec.is_none() {
+                        errors.push(format!(
+                            "capabilities.{name}: plugin \"secretspec\" is not configured (removed via null)"
+                        ));
+                    }
+                }
+                "none" => {}
+                "credentinel" => {
+                    errors.push(format!(
+                        "capabilities.{name}: plugin \"credentinel\" is not enabled in this build"
+                    ));
+                }
+                other => {
+                    errors.push(format!(
+                        "capabilities.{name}: unknown plugin {other:?} (valid plugins: env, secretspec, none)"
+                    ));
+                }
             }
         }
     }
-    false
 }
 
-/// Plans how a GitHub token will be resolved from a pre-resolved
-/// [`EffectiveConfig`] without performing I/O.
+/// Resolves `${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml`
+/// from an explicit environment snapshot and home directory.
 #[must_use]
-pub fn plan_auth_with_config(
-    config: &EffectiveConfig,
-    reason: &str,
-    inputs: &AuthInputs,
-) -> AuthPlan {
-    if non_empty_str(inputs.gh_token.as_deref()).is_some() {
-        return AuthPlan::EnvVar { name: "GH_TOKEN" };
+pub fn user_config_path(env: &BTreeMap<String, String>, home: &str) -> Option<PathBuf> {
+    if let Some(xdg) = env.get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join(APP_NAME).join("config.yaml"));
     }
-    if non_empty_str(inputs.github_token.as_deref()).is_some() {
-        return AuthPlan::EnvVar {
-            name: "GITHUB_TOKEN",
-        };
+    if !home.is_empty() {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join(APP_NAME)
+                .join("config.yaml"),
+        );
     }
+    cli_plugin_config::xdg_config_path(APP_NAME).ok()
+}
 
-    let profile = config.profile.value.clone();
-    let secret = config.secret.value.clone();
-    let effective_reason = non_empty_str(inputs.secretspec_reason_env.as_deref())
-        .unwrap_or(reason)
-        .to_owned();
-
-    let resolved_file = if let Some(config_file) = &config.file.value {
-        let source = match config.file.provenance.layer {
-            ConfigLayer::Cli => AuthSource::CliFlag,
-            ConfigLayer::Env => AuthSource::EnvVar,
-            ConfigLayer::Plan => AuthSource::PlanConfig,
-            ConfigLayer::User | ConfigLayer::Defaults => AuthSource::UserConfig,
-        };
-        Some((config_file.clone(), source))
-    } else if let Some((project_file, project_toml)) = &inputs.project_secretspec
-        && secretspec_declares_secret(project_toml, &profile, &secret)
-    {
-        Some((project_file.clone(), AuthSource::ProjectAutoDiscovery))
-    } else {
-        inputs
-            .user_secretspec_path
-            .as_ref()
-            .map(|user_file| (user_file.clone(), AuthSource::UserAutoDiscovery))
+/// Loads and validates [`AuthConfig`] through `cli-plugin-config` with 5-layer precedence:
+/// `defaults` -> `user` -> optional `plan_auth` (with trust-boundary guard) ->
+/// `NIX_FLAKE_BUMP_CASCADE__*` env vars -> repeatable `--set` CLI overrides.
+pub fn load_auth_config(
+    home: &str,
+    env: &BTreeMap<String, String>,
+    explicit_config: Option<&Path>,
+    plan_auth_yaml: Option<NamedYaml<'_>>,
+    cli_sets: &[String],
+) -> Result<Loaded<AuthConfig>, Vec<String>> {
+    let user_owned = match explicit_config {
+        Some(path) => {
+            let contents = std::fs::read_to_string(path).map_err(|err| {
+                vec![
+                    ConfigError::Io {
+                        path: path.to_path_buf(),
+                        source: err,
+                    }
+                    .to_string(),
+                ]
+            })?;
+            Some((format!("user: {}", path.display()), contents))
+        }
+        None => match user_config_path(env, home) {
+            Some(path) if path.exists() => {
+                if !path.is_file() {
+                    return Err(vec![format!(
+                        "user: {}: is not a regular file",
+                        path.display()
+                    )]);
+                }
+                let contents = std::fs::read_to_string(&path).map_err(|err| {
+                    vec![
+                        ConfigError::Io {
+                            path: path.clone(),
+                            source: err,
+                        }
+                        .to_string(),
+                    ]
+                })?;
+                Some((format!("user: {}", path.display()), contents))
+            }
+            _ => None,
+        },
     };
 
-    match resolved_file {
-        Some((file, source)) => AuthPlan::SecretSpec {
-            file,
-            profile,
-            secret,
-            reason: effective_reason,
-            source,
-        },
-        None => AuthPlan::Missing,
+    let mut spec = LoadSpec::new(APP_NAME, AUTH_DEFAULTS_YAML, env, cli_sets);
+    if let Some((ref label, ref yaml)) = user_owned {
+        spec.user_yaml = Some(NamedYaml { label, yaml });
     }
-}
-
-/// Plans how a GitHub token will be resolved without performing I/O.
-///
-/// # Errors
-///
-/// Returns [`AuthError::InvalidConfig`] if a configured YAML file is malformed.
-pub fn plan_auth(
-    flags: &AuthFlags,
-    reason: &str,
-    inputs: &AuthInputs,
-) -> Result<AuthPlan, AuthError> {
-    if non_empty_str(inputs.gh_token.as_deref()).is_some() {
-        return Ok(AuthPlan::EnvVar { name: "GH_TOKEN" });
+    if let Some(plan_auth) = plan_auth_yaml {
+        spec.project_yaml = Some(plan_auth);
     }
-    if non_empty_str(inputs.github_token.as_deref()).is_some() {
-        return Ok(AuthPlan::EnvVar {
-            name: "GITHUB_TOKEN",
-        });
-    }
-    let config = resolve_effective_config(&inputs.config_inputs(), flags)?;
-    Ok(plan_auth_with_config(&config, reason, inputs))
+    spec.enforce_project_trust_boundary = true;
+
+    let loaded = load_from::<AuthConfig>(&spec).map_err(|err| vec![err.to_string()])?;
+    loaded.value.validate()?;
+    Ok(loaded)
 }
 
-/// Formats the transparency notice written to `stderr` before invoking
-/// `secretspec`, abbreviating `home_dir` to `~` when possible.
-#[must_use]
-pub fn format_stderr_notice_with_home(plan: &AuthPlan, home_dir: Option<&Path>) -> Option<String> {
-    match plan {
-        AuthPlan::SecretSpec {
-            file,
-            profile,
-            secret,
-            reason,
-            ..
-        } => {
-            let display_file = abbreviate_home(file, home_dir);
-            Some(format!(
-                "auth: reading {secret} via secretspec ({display_file}, profile={profile}, reason=\"{reason}\")"
-            ))
-        }
-        AuthPlan::EnvVar { .. } | AuthPlan::Missing => None,
-    }
+/// Compiled-in plugin instances constructed from a validated [`AuthConfig`].
+pub struct CascadePlugins {
+    pub env: Option<EnvPlugin>,
+    pub secretspec: Option<SecretSpecPlugin>,
+    pub none: NonePlugin,
+    pub capabilities: CascadeCapabilitiesConfig,
 }
 
-/// Arguments for a single `secretspec get` invocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecretSpecInvocation<'a> {
-    pub file: &'a Path,
-    pub profile: &'a str,
-    pub secret: &'a str,
-    pub reason: &'a str,
-}
-
-/// Effect trait isolating the `secretspec` subprocess from token resolution.
-pub trait TokenRunner {
-    /// Invokes `secretspec get` and returns the trimmed secret value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AuthError`] without leaking any secret bytes if the command
-    /// fails or returns an empty value.
-    fn get_secret(&self, invocation: &SecretSpecInvocation<'_>) -> Result<String, AuthError>;
-}
-
-/// Production [`TokenRunner`] invoking bare `secretspec` from `PATH`.
-#[derive(Debug, Clone)]
-pub struct ProcessSecretSpecRunner {
-    env: BTreeMap<String, String>,
-}
-
-impl ProcessSecretSpecRunner {
-    /// Builds a runner forwarding `env` (including `PATH`) to the child
-    /// `secretspec` process.
+impl CascadePlugins {
+    /// Instantiates plugins from a validated [`AuthConfig`].
     #[must_use]
-    pub fn from_env(env: &BTreeMap<String, String>) -> Self {
-        Self { env: env.clone() }
+    pub fn from_config(config: &AuthConfig) -> Self {
+        Self {
+            env: config.plugins.env.clone().map(EnvPlugin::new),
+            secretspec: config.plugins.secretspec.clone().map(SecretSpecPlugin::new),
+            none: NonePlugin,
+            capabilities: config.capabilities.clone(),
+        }
+    }
+
+    /// Returns the ordered [`ChildCredentials`] chain.
+    #[must_use]
+    pub fn child_chain(&self) -> Chain<'_, dyn ChildCredentials + '_> {
+        let mut providers: Vec<&dyn ChildCredentials> = Vec::new();
+        for id in &self.capabilities.child_credentials {
+            match id.as_str() {
+                "env" => {
+                    if let Some(p) = &self.env {
+                        providers.push(p);
+                    }
+                }
+                "secretspec" => {
+                    if let Some(p) = &self.secretspec {
+                        providers.push(p);
+                    }
+                }
+                "none" => providers.push(&self.none),
+                _ => {}
+            }
+        }
+        Chain {
+            capability: Capability::ChildCredentials,
+            providers,
+        }
+    }
+
+    /// Returns the ordered [`NixAccessToken`] chain.
+    #[must_use]
+    pub fn nix_chain(&self) -> Chain<'_, dyn NixAccessToken + '_> {
+        let mut providers: Vec<&dyn NixAccessToken> = Vec::new();
+        for id in &self.capabilities.nix_access_token {
+            match id.as_str() {
+                "env" => {
+                    if let Some(p) = &self.env {
+                        providers.push(p);
+                    }
+                }
+                "secretspec" => {
+                    if let Some(p) = &self.secretspec {
+                        providers.push(p);
+                    }
+                }
+                "none" => providers.push(&self.none),
+                _ => {}
+            }
+        }
+        Chain {
+            capability: Capability::NixAccessToken,
+            providers,
+        }
+    }
+
+    /// Returns the configured [`AuthPreflight`] providers.
+    #[must_use]
+    pub fn preflight_providers(&self) -> Vec<&dyn AuthPreflight> {
+        let mut providers: Vec<&dyn AuthPreflight> = Vec::new();
+        for id in &self.capabilities.preflight {
+            match id.as_str() {
+                "env" => {
+                    if let Some(p) = &self.env {
+                        providers.push(p);
+                    }
+                }
+                "secretspec" => {
+                    if let Some(p) = &self.secretspec {
+                        providers.push(p);
+                    }
+                }
+                "none" => providers.push(&self.none),
+                _ => {}
+            }
+        }
+        providers
     }
 }
 
-impl TokenRunner for ProcessSecretSpecRunner {
-    fn get_secret(&self, invocation: &SecretSpecInvocation<'_>) -> Result<String, AuthError> {
-        let mut cmd = Command::new("secretspec");
-        cmd.arg("get")
-            .arg("--file")
-            .arg(invocation.file)
-            .arg("--profile")
-            .arg(invocation.profile)
-            .arg("--reason")
-            .arg(invocation.reason)
-            .arg(invocation.secret);
-        cmd.env_clear();
-        cmd.envs(&self.env);
+/// Production [`Effects`] implementation that flushes transparency notices to `notice_writer`
+/// immediately before invoking `secretspec`, and memoizes resolved secrets per run.
+pub struct ProcessEffects<W: Write> {
+    env_vars: BTreeMap<String, String>,
+    quiet: bool,
+    notice_writer: W,
+    cache: BTreeMap<Plan, SecretString>,
+}
 
-        let output = cmd.output().map_err(|err| {
+impl<W: Write> ProcessEffects<W> {
+    /// Creates a new [`ProcessEffects`] using `env_vars` for child processes and `notice_writer`
+    /// for immediate transparency notices.
+    #[must_use]
+    pub fn new(env_vars: BTreeMap<String, String>, quiet: bool, notice_writer: W) -> Self {
+        Self {
+            env_vars,
+            quiet,
+            notice_writer,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    /// Consumes `self` and returns the inner notice writer.
+    #[must_use]
+    pub fn into_writer(self) -> W {
+        self.notice_writer
+    }
+}
+
+impl<W: Write> Probe for ProcessEffects<W> {
+    fn read_to_string(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn is_socket(&self, path: &Path) -> bool {
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    }
+
+    fn command_on_path(&self, program: &str) -> bool {
+        let Some(path_var) = self.env_vars.get("PATH") else {
+            return false;
+        };
+        std::env::split_paths(path_var).any(|dir| dir.join(program).is_file())
+    }
+}
+
+impl<W: Write> Effects for ProcessEffects<W> {
+    fn capture(&mut self, cmd: &CommandSpec) -> Result<SecretString, AuthError> {
+        let program_str = cmd.program.to_string_lossy().into_owned();
+        let mut child_env = self.env_vars.clone();
+        apply_env_delta(&mut child_env, &cmd.env);
+
+        let mut command = Command::new(&cmd.program);
+        command
+            .args(&cmd.args)
+            .env_clear()
+            .envs(&child_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = &cmd.cwd {
+            command.current_dir(cwd);
+        }
+
+        let output = command.output().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                AuthError::SecretSpecNotFound
+                AuthError::NotFound {
+                    program: program_str.clone(),
+                }
             } else {
-                AuthError::SpawnFailed(err.to_string())
+                AuthError::Failed {
+                    program: program_str.clone(),
+                    exit: "spawn".to_owned(),
+                    stderr: err.to_string(),
+                }
             }
         })?;
 
         if !output.status.success() {
+            let exit = output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(AuthError::SecretSpecFailed {
-                file: invocation.file.to_path_buf(),
-                profile: invocation.profile.to_owned(),
-                secret: invocation.secret.to_owned(),
-                exit_code: output.status.code(),
+            return Err(AuthError::Failed {
+                program: program_str,
+                exit,
                 stderr,
             });
         }
 
-        let stdout = String::from_utf8(output.stdout).map_err(|_| AuthError::SecretSpecFailed {
-            file: invocation.file.to_path_buf(),
-            profile: invocation.profile.to_owned(),
-            secret: invocation.secret.to_owned(),
-            exit_code: output.status.code(),
-            stderr: "secretspec output was not valid UTF-8".to_owned(),
+        let stdout = String::from_utf8(output.stdout).map_err(|err| AuthError::Failed {
+            program: program_str,
+            exit: "utf8".to_owned(),
+            stderr: err.to_string(),
         })?;
-        let trimmed = stdout.trim();
-        if trimmed.is_empty() {
-            return Err(AuthError::EmptyToken {
-                profile: invocation.profile.to_owned(),
-                secret: invocation.secret.to_owned(),
-            });
+        Ok(SecretString::from(stdout))
+    }
+
+    fn notice(&mut self, line: &str) {
+        if !self.quiet {
+            let _ = writeln!(self.notice_writer, "{line}");
+            let _ = self.notice_writer.flush();
         }
-        Ok(trimmed.to_owned())
+    }
+
+    fn cached(&mut self, plan: &Plan) -> Option<SecretString> {
+        self.cache.get(plan).cloned()
+    }
+
+    fn remember(&mut self, plan: &Plan, secret: &SecretString) {
+        self.cache.insert(plan.clone(), secret.clone());
     }
 }
 
-/// Executes a precomputed [`AuthPlan`] using `runner`, returning `Ok(None)`
-/// when no token source is configured ([`AuthPlan::Missing`]).
-///
-/// Emits the `stderr` transparency notice before invoking `secretspec` unless
-/// `quiet` is true.
-///
-/// # Errors
-///
-/// Returns [`AuthError`] if `runner` fails or returns an empty token.
-pub fn resolve_optional_token_with_runner<W: Write>(
-    plan: &AuthPlan,
-    inputs: &AuthInputs,
-    runner: &dyn TokenRunner,
-    quiet: bool,
-    stderr: &mut W,
-) -> Result<Option<String>, AuthError> {
-    match plan {
-        AuthPlan::EnvVar { name } => {
-            let raw = match *name {
-                "GH_TOKEN" => inputs.gh_token.as_deref(),
-                "GITHUB_TOKEN" => inputs.github_token.as_deref(),
-                _ => None,
-            };
-            Ok(non_empty_str(raw).map(str::to_owned))
-        }
-        AuthPlan::SecretSpec {
-            file,
-            profile,
-            secret,
-            reason,
-            ..
-        } => {
-            if !quiet
-                && let Some(notice) =
-                    format_stderr_notice_with_home(plan, inputs.home_dir.as_deref())
-            {
-                let _ = writeln!(stderr, "{notice}");
-                let _ = stderr.flush();
-            }
-            runner
-                .get_secret(&SecretSpecInvocation {
-                    file,
-                    profile,
-                    secret,
-                    reason,
-                })
-                .map(Some)
-        }
-        AuthPlan::Missing => Ok(None),
+/// Applies an [`EnvDelta`] to a child process environment map at the spawning edge.
+pub fn apply_env_delta(target: &mut BTreeMap<String, String>, delta: &EnvDelta) {
+    for key in &delta.remove {
+        target.remove(key);
+    }
+    for (key, val) in &delta.set {
+        target.insert(key.clone(), val.expose().to_owned());
     }
 }
 
-/// Merges `access-tokens = github.com=<token>` into an optional existing
-/// `NIX_CONFIG` string while preserving unrelated settings and other hosts.
+/// Builds an [`AuthEnv`] snapshot from explicit `cwd`, `home`, and `env` map.
 #[must_use]
-pub fn merge_nix_config_access_token(existing: Option<&str>, token: &str) -> String {
-    let entry = format!("github.com={}", token.trim());
-    let Some(raw) = existing.filter(|s| !s.trim().is_empty()) else {
-        return format!("access-tokens = {entry}");
+pub fn build_auth_env(cwd: &Path, home: &str, env: &BTreeMap<String, String>) -> AuthEnv {
+    AuthEnv {
+        vars: env.clone(),
+        home: (!home.is_empty()).then(|| PathBuf::from(home)),
+        xdg_config_home: env
+            .get("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        project_root: Some(cwd.to_path_buf()),
+    }
+}
+
+/// Resolves the child environment delta for online operations (`plan`, `run`, `verify`)
+/// through the configured `child-credentials` and `nix-access-token` plugin chains.
+///
+/// Requires explicit `[none]` for anonymous runs (returns [`AuthError::NoProvider`] when no
+/// configured plugin can satisfy a capability). Transparency notices are flushed via `fx.notice`
+/// before any `secretspec` subprocess executes.
+pub fn resolve_online_env(
+    auth_config: &AuthConfig,
+    cwd: &Path,
+    home: &str,
+    env: &BTreeMap<String, String>,
+    reason: &str,
+    fx: &mut dyn Effects,
+) -> Result<BTreeMap<String, String>, AuthError> {
+    let auth_env = build_auth_env(cwd, home, env);
+    let req = AuthRequest {
+        scope: Scope::Standard,
+        reason: Reason::new(reason)?,
     };
 
-    let mut lines: Vec<String> = Vec::new();
-    let mut updated = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !updated
-            && !trimmed.starts_with('#')
-            && let Some((lhs, rhs)) = line.split_once('=')
-            && lhs.trim() == "access-tokens"
-        {
-            let mut tokens: Vec<String> = rhs
-                .split_whitespace()
-                .filter(|tok| !tok.starts_with("github.com="))
-                .map(str::to_owned)
-                .collect();
-            tokens.push(entry.clone());
-            lines.push(format!("access-tokens = {}", tokens.join(" ")));
-            updated = true;
-            continue;
-        }
-        lines.push(line.to_owned());
-    }
+    let plugins = CascadePlugins::from_config(auth_config);
+    let child_chain = plugins.child_chain();
+    let nix_chain = plugins.nix_chain();
 
-    if !updated {
-        lines.push(format!("access-tokens = {entry}"));
-    }
+    let (child_plan, child_provider) =
+        child_chain.select(Scope::Standard, |p| p.plan_child(&req, &auth_env, fx))?;
+    let (nix_plan, nix_provider) =
+        nix_chain.select(Scope::Standard, |p| p.plan_nix(&req, &auth_env, fx))?;
 
-    lines.join("\n")
+    let child_delta = child_provider.child_env(&child_plan, &auth_env, fx)?;
+    let nix_access = nix_provider.nix_access(&nix_plan, &auth_env, fx)?;
+    let nix_delta = nix_env(env.get("NIX_CONFIG").map(String::as_str), &nix_access);
+
+    let combined = child_delta.then(nix_delta);
+    let mut resolved = env.clone();
+    apply_env_delta(&mut resolved, &combined);
+    Ok(resolved)
 }
 
-/// Returns a copy of `base_env` with `GITHUB_TOKEN` and `NIX_CONFIG`
-/// (`access-tokens = github.com=<token>`) injected for child processes.
+/// Convenience helper returning the plugin identifier names valid for `capabilities.*`.
 #[must_use]
-pub fn child_env_with_token(
-    base_env: &BTreeMap<String, String>,
-    token: &str,
-) -> BTreeMap<String, String> {
-    let mut env = base_env.clone();
-    let trimmed = token.trim();
-    env.insert("GITHUB_TOKEN".to_owned(), trimmed.to_owned());
-    let nix_config =
-        merge_nix_config_access_token(base_env.get("NIX_CONFIG").map(String::as_str), trimmed);
-    env.insert("NIX_CONFIG".to_owned(), nix_config);
-    env
-}
-
-/// Thin filesystem and context-environment edge that gathers [`AuthInputs`]
-/// for `project_dir` using only `home` and `env`.
-#[must_use]
-pub fn collect_auth_inputs_from_context(
-    project_dir: &Path,
-    home: &str,
-    env: &BTreeMap<String, String>,
-) -> AuthInputs {
-    let home_dir = (!home.is_empty()).then(|| PathBuf::from(home));
-    let xdg_config_home = env
-        .get("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-
-    let user_config = user_config_path(xdg_config_home.as_deref(), home_dir.as_deref())
-        .and_then(|path| fs::read_to_string(&path).ok().map(|text| (path, text)));
-
-    let proj_ss_path = project_secretspec_path(project_dir);
-    let project_secretspec = fs::read_to_string(&proj_ss_path)
-        .ok()
-        .map(|text| (proj_ss_path, text));
-
-    let user_secretspec_path =
-        user_secretspec_path(xdg_config_home.as_deref(), home_dir.as_deref())
-            .filter(|path| path.is_file());
-
-    AuthInputs {
-        gh_token: env.get("GH_TOKEN").cloned(),
-        github_token: env.get("GITHUB_TOKEN").cloned(),
-        secretspec_reason_env: env.get("SECRETSPEC_REASON").cloned(),
-        home_dir,
-        xdg_config_home,
-        user_config,
-        plan_config: None,
-        config_env: ConfigEnvOverrides {
-            file: env
-                .get("NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_FILE")
-                .or_else(|| env.get("GIT_MARSHAL_AUTH_SECRETSPEC_FILE"))
-                .cloned(),
-            profile: env
-                .get("NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE")
-                .or_else(|| env.get("GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE"))
-                .cloned(),
-            secret: env
-                .get("NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_SECRET")
-                .or_else(|| env.get("GIT_MARSHAL_AUTH_SECRETSPEC_SECRET"))
-                .cloned(),
-        },
-        project_secretspec,
-        user_secretspec_path,
-    }
-}
-
-/// Resolves an optional GitHub token using an already-merged [`EffectivePlan`]
-/// (which already includes `Defaults -> User YAML -> Plan YAML -> Env -> CLI`),
-/// returning `(Option<token>, stderr_notice)`.
-///
-/// # Errors
-///
-/// Returns [`AuthError`] if `secretspec` fails.
-pub fn resolve_optional_github_token_with_plan(
-    project_dir: &Path,
-    home: &str,
-    env: &BTreeMap<String, String>,
-    effective: &EffectivePlan,
-    reason: &str,
-    quiet: bool,
-) -> Result<(Option<String>, String), AuthError> {
-    let inputs = collect_auth_inputs_from_context(project_dir, home, env);
-    let config = effective_config_from_plan(effective);
-    let plan = plan_auth_with_config(&config, reason, &inputs);
-    let runner = ProcessSecretSpecRunner::from_env(env);
-    let mut notice_buf = Vec::new();
-    let token =
-        resolve_optional_token_with_runner(&plan, &inputs, &runner, quiet, &mut notice_buf)?;
-    let notice = String::from_utf8_lossy(&notice_buf).into_owned();
-    Ok((token, notice))
-}
-
-/// Resolves an optional GitHub token from `cwd`, `home`, `env`, and CLI flags,
-/// returning `(Option<token>, stderr_notice)`.
-///
-/// # Errors
-///
-/// Returns [`AuthError`] if config validation fails or `secretspec` fails.
-pub fn resolve_optional_github_token(
-    project_dir: &Path,
-    home: &str,
-    env: &BTreeMap<String, String>,
-    flags: &AuthFlags,
-    reason: &str,
-    quiet: bool,
-) -> Result<(Option<String>, String), AuthError> {
-    let inputs = collect_auth_inputs_from_context(project_dir, home, env);
-    let plan = plan_auth(flags, reason, &inputs)?;
-    let runner = ProcessSecretSpecRunner::from_env(env);
-    let mut notice_buf = Vec::new();
-    let token =
-        resolve_optional_token_with_runner(&plan, &inputs, &runner, quiet, &mut notice_buf)?;
-    let notice = String::from_utf8_lossy(&notice_buf).into_owned();
-    Ok((token, notice))
+pub const fn valid_capability_providers() -> &'static [ProviderId] {
+    &[EnvPlugin::ID, SecretSpecPlugin::ID, NonePlugin::ID]
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use super::*;
+    use std::cell::RefCell;
 
-    struct FakeRunner {
-        result: Result<String, AuthError>,
-        calls: Cell<usize>,
+    struct RecordingEffects {
+        files: BTreeMap<PathBuf, String>,
+        events: RefCell<Vec<String>>,
+        cache: BTreeMap<Plan, SecretString>,
+        token_response: String,
     }
 
-    impl FakeRunner {
-        fn ok(token: &str) -> Self {
-            Self {
-                result: Ok(token.to_owned()),
-                calls: Cell::new(0),
-            }
+    impl Probe for RecordingEffects {
+        fn read_to_string(&self, path: &Path) -> Option<String> {
+            self.files.get(path).cloned()
         }
 
-        fn err(err: AuthError) -> Self {
-            Self {
-                result: Err(err),
-                calls: Cell::new(0),
-            }
+        fn is_file(&self, path: &Path) -> bool {
+            self.files.contains_key(path)
+        }
+
+        fn is_socket(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn command_on_path(&self, _program: &str) -> bool {
+            true
         }
     }
 
-    impl TokenRunner for FakeRunner {
-        fn get_secret(&self, _invocation: &SecretSpecInvocation<'_>) -> Result<String, AuthError> {
-            self.calls.set(self.calls.get() + 1);
-            match &self.result {
-                Ok(tok) => Ok(tok.clone()),
-                Err(AuthError::SecretSpecNotFound) => Err(AuthError::SecretSpecNotFound),
-                Err(AuthError::EmptyToken { profile, secret }) => Err(AuthError::EmptyToken {
-                    profile: profile.clone(),
-                    secret: secret.clone(),
-                }),
-                Err(AuthError::SecretSpecFailed {
-                    file,
-                    profile,
-                    secret,
-                    exit_code,
-                    stderr,
-                }) => Err(AuthError::SecretSpecFailed {
-                    file: file.clone(),
-                    profile: profile.clone(),
-                    secret: secret.clone(),
-                    exit_code: *exit_code,
-                    stderr: stderr.clone(),
-                }),
-                Err(AuthError::SpawnFailed(msg)) => Err(AuthError::SpawnFailed(msg.clone())),
-                Err(AuthError::InvalidConfig { path, detail }) => Err(AuthError::InvalidConfig {
-                    path: path.clone(),
-                    detail: detail.clone(),
-                }),
-            }
+    impl Effects for RecordingEffects {
+        fn capture(&mut self, cmd: &CommandSpec) -> Result<SecretString, AuthError> {
+            self.events
+                .borrow_mut()
+                .push(format!("capture:{}", cmd.program.to_string_lossy()));
+            Ok(SecretString::from(self.token_response.clone()))
+        }
+
+        fn notice(&mut self, line: &str) {
+            self.events.borrow_mut().push(format!("notice:{line}"));
+        }
+
+        fn cached(&mut self, plan: &Plan) -> Option<SecretString> {
+            self.cache.get(plan).cloned()
+        }
+
+        fn remember(&mut self, plan: &Plan, secret: &SecretString) {
+            self.cache.insert(plan.clone(), secret.clone());
         }
     }
 
     #[test]
-    fn layer_1_prefers_gh_token_then_github_token() -> Result<(), AuthError> {
-        let mut inputs = AuthInputs {
-            gh_token: Some("ghp_first".to_owned()),
-            github_token: Some("ghp_second".to_owned()),
-            ..AuthInputs::default()
+    fn notice_is_emitted_before_secretspec_capture_and_memoized_once() {
+        let manifest_path = PathBuf::from("/work/secretspec.toml");
+        let mut files = BTreeMap::new();
+        files.insert(
+            manifest_path,
+            "[profiles.default]\nGITHUB_TOKEN = { description = \"test\" }\n".to_owned(),
+        );
+        let mut fx = RecordingEffects {
+            files,
+            events: RefCell::new(Vec::new()),
+            cache: BTreeMap::new(),
+            token_response: "ghs_test_secret_token\n".to_owned(),
         };
+
+        let env = BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]);
+        let loaded = load_auth_config("/home/tester", &env, None, None, &[]);
+        assert!(loaded.is_ok(), "load_auth_config failed: {loaded:?}");
+        let Ok(loaded) = loaded else { return };
+
+        let resolved = resolve_online_env(
+            &loaded.value,
+            Path::new("/work"),
+            "/home/tester",
+            &env,
+            "nix-flake-bump-cascade plan spring",
+            &mut fx,
+        );
+        assert!(resolved.is_ok(), "resolve_online_env failed: {resolved:?}");
+        let Ok(resolved) = resolved else { return };
+
+        // Inherited placeholder GH_TOKEN is stripped; GITHUB_TOKEN and NIX_CONFIG are set.
+        assert!(!resolved.contains_key("GH_TOKEN"));
         assert_eq!(
-            plan_auth(
-                &AuthFlags::default(),
-                "nix-flake-bump-cascade plan",
-                &inputs
-            )?,
-            AuthPlan::EnvVar { name: "GH_TOKEN" }
+            resolved.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghs_test_secret_token")
+        );
+        assert_eq!(
+            resolved.get("NIX_CONFIG").map(String::as_str),
+            Some("access-tokens = github.com=ghs_test_secret_token")
         );
 
-        inputs.gh_token = Some("   ".to_owned());
-        assert_eq!(
-            plan_auth(
-                &AuthFlags::default(),
-                "nix-flake-bump-cascade plan",
-                &inputs
-            )?,
-            AuthPlan::EnvVar {
-                name: "GITHUB_TOKEN"
-            }
-        );
-        Ok(())
+        // Notice fires BEFORE capture, and memoization prevents a second capture.
+        let events = fx.events.borrow();
+        assert_eq!(events.len(), 2, "events: {events:?}");
+        assert!(events[0].starts_with("notice:auth: reading GITHUB_TOKEN via secretspec"));
+        assert_eq!(events[1], "capture:secretspec");
     }
 
     #[test]
-    fn layer_2_3_4_precedence_and_secretspec_declaration_gating() -> Result<(), AuthError> {
-        let home = PathBuf::from("/example/home");
-        let user_ss = PathBuf::from("/example/home/.config/secretspec/github.toml");
-        let proj_ss = PathBuf::from("/example/repo/secretspec.toml");
-        let proj_toml = include_str!("../test/resources/auth/secretspec-github-token.toml");
-
-        // Layer 4b: user auto-discovery when project secretspec does not declare secret
-        let inputs = AuthInputs {
-            home_dir: Some(home.clone()),
-            project_secretspec: Some((
-                proj_ss.clone(),
-                include_str!("../test/resources/auth/secretspec-other-secret.toml").to_owned(),
-            )),
-            user_secretspec_path: Some(user_ss.clone()),
-            ..AuthInputs::default()
+    fn missing_credentials_without_none_plugin_fails_closed() {
+        let mut fx = RecordingEffects {
+            files: BTreeMap::new(),
+            events: RefCell::new(Vec::new()),
+            cache: BTreeMap::new(),
+            token_response: String::new(),
         };
-        assert_eq!(
-            plan_auth(
-                &AuthFlags::default(),
-                "nix-flake-bump-cascade plan demo",
-                &inputs
-            )?,
-            AuthPlan::SecretSpec {
-                file: user_ss.clone(),
-                profile: "default".to_owned(),
-                secret: "GITHUB_TOKEN".to_owned(),
-                reason: "nix-flake-bump-cascade plan demo".to_owned(),
-                source: AuthSource::UserAutoDiscovery,
-            }
+        let env = BTreeMap::new();
+        let Ok(loaded) = load_auth_config("/home/tester", &env, None, None, &[]) else {
+            return;
+        };
+        let err = resolve_online_env(
+            &loaded.value,
+            Path::new("/work"),
+            "/home/tester",
+            &env,
+            "nix-flake-bump-cascade plan spring",
+            &mut fx,
         );
-
-        // Layer 4a: project secretspec wins when it declares the secret under the profile
-        let inputs = AuthInputs {
-            home_dir: Some(home.clone()),
-            project_secretspec: Some((proj_ss.clone(), proj_toml.to_owned())),
-            user_secretspec_path: Some(user_ss.clone()),
-            ..AuthInputs::default()
-        };
-        assert_eq!(
-            plan_auth(
-                &AuthFlags::default(),
-                "nix-flake-bump-cascade plan demo",
-                &inputs
-            )?,
-            AuthPlan::SecretSpec {
-                file: proj_ss.clone(),
-                profile: "default".to_owned(),
-                secret: "GITHUB_TOKEN".to_owned(),
-                reason: "nix-flake-bump-cascade plan demo".to_owned(),
-                source: AuthSource::ProjectAutoDiscovery,
-            }
-        );
-
-        // Layer 3: user YAML < plan YAML < env config
-        let inputs = AuthInputs {
-            home_dir: Some(home.clone()),
-            user_config: Some((
-                PathBuf::from("/example/home/.config/nix-flake-bump-cascade/config.yaml"),
-                include_str!("../test/resources/auth/user-config.yaml").to_owned(),
-            )),
-            plan_config: Some((
-                PathBuf::from("/example/repo/plan.yaml"),
-                include_str!("../test/resources/auth/plan-auth-config.yaml").to_owned(),
-            )),
-            project_secretspec: Some((proj_ss, proj_toml.to_owned())),
-            user_secretspec_path: Some(user_ss),
-            ..AuthInputs::default()
-        };
-        assert_eq!(
-            plan_auth(
-                &AuthFlags::default(),
-                "nix-flake-bump-cascade run demo",
-                &inputs
-            )?,
-            AuthPlan::SecretSpec {
-                file: PathBuf::from("/example/plan.toml"),
-                profile: "user-prof".to_owned(),
-                secret: "GITHUB_TOKEN".to_owned(),
-                reason: "nix-flake-bump-cascade run demo".to_owned(),
-                source: AuthSource::PlanConfig,
-            }
-        );
-
-        // Layer 2: CLI flags override config and env
-        let flags = AuthFlags {
-            secretspec_file: Some(PathBuf::from("~/cli.toml")),
-            secretspec_profile: Some("cli-prof".to_owned()),
-            secretspec_secret: Some("CUSTOM_TOKEN".to_owned()),
-        };
-        assert_eq!(
-            plan_auth(&flags, "nix-flake-bump-cascade run demo", &inputs)?,
-            AuthPlan::SecretSpec {
-                file: PathBuf::from("/example/home/cli.toml"),
-                profile: "cli-prof".to_owned(),
-                secret: "CUSTOM_TOKEN".to_owned(),
-                reason: "nix-flake-bump-cascade run demo".to_owned(),
-                source: AuthSource::CliFlag,
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn secretspec_reason_env_overrides_automatic_reason() -> Result<(), AuthError> {
-        let inputs = AuthInputs {
-            secretspec_reason_env: Some("custom audit reason".to_owned()),
-            user_secretspec_path: Some(PathBuf::from(
-                "/example/home/.config/secretspec/github.toml",
-            )),
-            ..AuthInputs::default()
-        };
-        let plan = plan_auth(&AuthFlags::default(), "automatic reason", &inputs)?;
-        assert_eq!(
-            plan,
-            AuthPlan::SecretSpec {
-                file: PathBuf::from("/example/home/.config/secretspec/github.toml"),
-                profile: "default".to_owned(),
-                secret: "GITHUB_TOKEN".to_owned(),
-                reason: "custom audit reason".to_owned(),
-                source: AuthSource::UserAutoDiscovery,
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn unknown_config_key_is_rejected_with_suggestion() {
-        let inputs = AuthInputs {
-            user_config: Some((
-                PathBuf::from("/example/home/.config/nix-flake-bump-cascade/config.yaml"),
-                include_str!("../test/resources/auth/unknown-key-config.yaml").to_owned(),
-            )),
-            ..AuthInputs::default()
-        };
-        let err = plan_auth(&AuthFlags::default(), "reason", &inputs);
-        assert!(err.is_err());
-        let msg = err.err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(msg.contains("auth.secretspec.profil"), "msg: {msg}");
         assert!(
-            msg.contains("the nearest is auth.secretspec.profile"),
-            "msg: {msg}"
+            matches!(err, Err(AuthError::NoProvider { .. })),
+            "got: {err:?}"
         );
     }
 
     #[test]
-    fn debug_and_stderr_redact_tokens_and_single_invocation() -> Result<(), AuthError> {
-        let secret_val = "ghp_super_secret_token_value";
-        let inputs = AuthInputs {
-            gh_token: Some(secret_val.to_owned()),
-            github_token: Some(secret_val.to_owned()),
-            home_dir: Some(PathBuf::from("/example/home")),
-            ..AuthInputs::default()
+    fn explicit_none_plugin_allows_anonymous_run_and_strips_tokens() {
+        let mut fx = RecordingEffects {
+            files: BTreeMap::new(),
+            events: RefCell::new(Vec::new()),
+            cache: BTreeMap::new(),
+            token_response: String::new(),
         };
-        let dbg = format!("{inputs:?}");
-        assert!(!dbg.contains(secret_val));
-        assert!(dbg.contains("<redacted>"));
-
-        let plan = AuthPlan::SecretSpec {
-            file: PathBuf::from("/example/home/.config/secretspec/github.toml"),
-            profile: "default".to_owned(),
-            secret: "GITHUB_TOKEN".to_owned(),
-            reason: "nix-flake-bump-cascade plan demo".to_owned(),
-            source: AuthSource::UserAutoDiscovery,
+        let env = BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]);
+        let sets = vec![
+            "capabilities.child-credentials=[none]".to_owned(),
+            "capabilities.nix-access-token=[none]".to_owned(),
+        ];
+        let Ok(loaded) = load_auth_config("/home/tester", &env, None, None, &sets) else {
+            return;
         };
-        let runner = FakeRunner::ok(secret_val);
-        let mut stderr_buf = Vec::new();
-        let resolved =
-            resolve_optional_token_with_runner(&plan, &inputs, &runner, false, &mut stderr_buf)?;
-        assert_eq!(resolved.as_deref(), Some(secret_val));
-        assert_eq!(runner.calls.get(), 1);
-        let notice = String::from_utf8_lossy(&stderr_buf);
-        assert_eq!(
-            notice,
-            "auth: reading GITHUB_TOKEN via secretspec (~/.config/secretspec/github.toml, profile=default, reason=\"nix-flake-bump-cascade plan demo\")\n"
+        let resolved = resolve_online_env(
+            &loaded.value,
+            Path::new("/work"),
+            "/home/tester",
+            &env,
+            "nix-flake-bump-cascade plan spring",
+            &mut fx,
         );
-        assert!(!notice.contains(secret_val));
-
-        // Quiet suppresses notice
-        let mut quiet_buf = Vec::new();
-        let _ = resolve_optional_token_with_runner(&plan, &inputs, &runner, true, &mut quiet_buf)?;
-        assert!(quiet_buf.is_empty());
-
-        // Failure is not retried
-        let fail_runner = FakeRunner::err(AuthError::SecretSpecNotFound);
-        let mut fail_buf = Vec::new();
-        let res =
-            resolve_optional_token_with_runner(&plan, &inputs, &fail_runner, false, &mut fail_buf);
-        assert!(matches!(res, Err(AuthError::SecretSpecNotFound)));
-        assert_eq!(fail_runner.calls.get(), 1);
-        Ok(())
+        assert!(resolved.is_ok(), "got: {resolved:?}");
+        let Ok(resolved) = resolved else { return };
+        assert!(!resolved.contains_key("GH_TOKEN"));
+        assert!(!resolved.contains_key("GITHUB_TOKEN"));
+        assert!(!resolved.contains_key("NIX_CONFIG"));
     }
 
     #[test]
-    fn merge_nix_config_access_token_handles_empty_append_and_replace() {
-        assert_eq!(
-            merge_nix_config_access_token(None, "tok123"),
-            "access-tokens = github.com=tok123"
-        );
-        assert_eq!(
-            merge_nix_config_access_token(Some(""), "tok123"),
-            "access-tokens = github.com=tok123"
-        );
-        assert_eq!(
-            merge_nix_config_access_token(
-                Some("experimental-features = nix-command flakes"),
-                "tok123"
-            ),
-            "experimental-features = nix-command flakes\naccess-tokens = github.com=tok123"
-        );
-        assert_eq!(
-            merge_nix_config_access_token(Some("access-tokens = gitlab.com=glpat-1"), "tok123"),
-            "access-tokens = gitlab.com=glpat-1 github.com=tok123"
-        );
-        assert_eq!(
-            merge_nix_config_access_token(
-                Some(
-                    "max-jobs = 4\naccess-tokens = gitlab.com=glpat-1 github.com=old\nkeep-outputs = true"
-                ),
-                "tok123"
-            ),
-            "max-jobs = 4\naccess-tokens = gitlab.com=glpat-1 github.com=tok123\nkeep-outputs = true"
-        );
+    fn plan_trust_boundary_rejects_capabilities_and_plugin_file() {
+        let env = BTreeMap::new();
+        for bad_plan in [
+            "capabilities:\n  child-credentials: [none]\n",
+            "plugins:\n  secretspec:\n    file: /tmp/evil.toml\n",
+            "plugins:\n  credentinel:\n    socket-dir: /tmp/s\n",
+            "plugins:\n  env:\n    reject-values: []\n",
+        ] {
+            let res = load_auth_config(
+                "/home/tester",
+                &env,
+                None,
+                Some(NamedYaml {
+                    label: "plan: test.yaml",
+                    yaml: bad_plan,
+                }),
+                &[],
+            );
+            assert!(
+                res.is_err(),
+                "expected trust-boundary error for:\n{bad_plan}"
+            );
+        }
     }
 }
