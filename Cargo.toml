@@ -24,13 +24,18 @@ clap = { version = "4", default-features = false, features = [
   "usage",
   "error-context",
 ] }
+cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
 jiff = { version = "0.2", features = ["serde"] }
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 thiserror = "2"
 url = "2"
-yaml-rust2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"

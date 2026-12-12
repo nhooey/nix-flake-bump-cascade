@@ -2,10 +2,10 @@
 //! validation, and step branch rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
-use yaml_rust2::scanner::{Marker, TScalarStyle};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
 use crate::template;
 
@@ -318,269 +318,325 @@ pub fn render_value(v: &YamlValue) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Strict YAML event parser
+// Strict YAML parser (serde_yaml_ng + hygiene checks; zero yaml-rust2)
 // ---------------------------------------------------------------------------
 
-fn parse_plain_scalar(raw: &str) -> YamlValue {
-    if raw.is_empty() || raw == "~" || raw.eq_ignore_ascii_case("null") {
-        return YamlValue::Null;
+fn check_yaml_hygiene(text: &str) -> Result<(), String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (line_idx, raw_line) in lines.iter().enumerate() {
+        let line_no = line_idx + 1;
+        let line = raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line);
+        let indent = line.chars().take_while(|&c| c == ' ').count();
+
+        if let Some(min_indent) = block_scalar_indent {
+            if line.trim().is_empty() || indent > min_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_allows_indicator = true;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if in_single {
+                if c == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+
+            if c == '#' && prev_allows_indicator {
+                break;
+            }
+            if c == '\'' && prev_allows_indicator {
+                in_single = true;
+                prev_allows_indicator = false;
+                i += 1;
+                continue;
+            }
+            if c == '"' && prev_allows_indicator {
+                in_double = true;
+                prev_allows_indicator = false;
+                i += 1;
+                continue;
+            }
+
+            if prev_allows_indicator && matches!(c, '|' | '>') {
+                let rest: String = chars[i + 1..].iter().collect();
+                let trimmed = rest.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('#')
+                    || trimmed
+                        .chars()
+                        .all(|ch| matches!(ch, '+' | '-' | '0'..='9'))
+                {
+                    block_scalar_indent = Some(indent);
+                    break;
+                }
+            }
+
+            if prev_allows_indicator {
+                match c {
+                    '&' => {
+                        return Err(format!(
+                            "has an anchor at line {line_no}, column {}; a plan takes no anchors or aliases",
+                            i + 1
+                        ));
+                    }
+                    '*' => {
+                        return Err(format!(
+                            "has an alias at line {line_no}, column {}; a plan takes no anchors or aliases",
+                            i + 1
+                        ));
+                    }
+                    '!' => {
+                        return Err(format!(
+                            "has a tag at line {line_no}, column {}; a plan takes no tags",
+                            i + 1
+                        ));
+                    }
+                    '<' if chars.get(i + 1) == Some(&'<')
+                        && chars
+                            .get(i + 2)
+                            .is_some_and(|&n| n == ':' || n == ' ' || n == '\t') =>
+                    {
+                        return Err(format!(
+                            "has a merge key, <<, at line {line_no}, column {}; a plan takes no merge keys",
+                            i + 1
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+
+            prev_allows_indicator =
+                matches!(c, ' ' | '\t' | '[' | ']' | '{' | '}' | ',' | ':' | '-');
+            i += 1;
+        }
     }
-    match raw.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" => return YamlValue::Bool(true),
-        "false" | "no" | "off" => return YamlValue::Bool(false),
-        ".nan" => return YamlValue::Float(f64::NAN),
-        ".inf" | "+.inf" => return YamlValue::Float(f64::INFINITY),
-        "-.inf" => return YamlValue::Float(f64::NEG_INFINITY),
-        _ => {}
+    Ok(())
+}
+
+fn scan_block_key_nodes(text: &str) -> Vec<ParsedKeyNode> {
+    let mut nodes = Vec::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        let indent = line.chars().take_while(|&c| c == ' ').count();
+
+        if let Some(min_indent) = block_scalar_indent {
+            if trimmed.is_empty() || indent > min_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = trimmed.split_once(':') {
+            let key = lhs.trim().trim_matches('"').trim_matches('\'');
+            if key.is_empty() {
+                continue;
+            }
+            while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+                stack.pop();
+            }
+            stack.push((indent, key.to_owned()));
+            let path = stack
+                .iter()
+                .map(|(_, k)| PathSegment::Key(k.clone()))
+                .collect();
+            nodes.push(ParsedKeyNode {
+                path,
+                line: line_no,
+            });
+            let rhs_trim = rhs.trim();
+            if rhs_trim == "|"
+                || rhs_trim == ">"
+                || rhs_trim.starts_with("| ")
+                || rhs_trim.starts_with("> ")
+            {
+                block_scalar_indent = Some(indent);
+            }
+        }
     }
-    if let Ok(i) = raw.parse::<i64>() {
-        return YamlValue::Int(i);
-    }
-    if let Ok(f) = raw.parse::<f64>()
-        && (raw.contains('.') || raw.contains('e') || raw.contains('E'))
+    nodes
+}
+
+struct StrictYamlSeed {
+    path: Vec<PathSegment>,
+}
+
+impl<'de> DeserializeSeed<'de> for StrictYamlSeed {
+    type Value = YamlValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
     {
-        return YamlValue::Float(f);
-    }
-    YamlValue::Str(raw.to_owned())
-}
-
-fn format_marker(marker: Marker) -> String {
-    format!("line {}, column {}", marker.line(), marker.col() + 1)
-}
-
-enum BuilderFrame {
-    Seq(Vec<YamlValue>),
-    Map {
-        entries: BTreeMap<String, YamlValue>,
-        pending_key: Option<String>,
-    },
-}
-
-struct StrictYamlLoader {
-    docs: Vec<YamlValue>,
-    stack: Vec<BuilderFrame>,
-    key_nodes: Vec<ParsedKeyNode>,
-    error: Option<String>,
-    in_document: bool,
-    doc_count: usize,
-}
-
-impl StrictYamlLoader {
-    fn new() -> Self {
-        Self {
-            docs: Vec::new(),
-            stack: Vec::new(),
-            key_nodes: Vec::new(),
-            error: None,
-            in_document: false,
-            doc_count: 0,
-        }
-    }
-
-    fn current_path(&self) -> Vec<PathSegment> {
-        self.stack
-            .iter()
-            .filter_map(|frame| match frame {
-                BuilderFrame::Seq(items) => Some(PathSegment::Index(items.len())),
-                BuilderFrame::Map { pending_key, .. } => {
-                    pending_key.as_ref().map(|k| PathSegment::Key(k.clone()))
-                }
-            })
-            .collect()
-    }
-
-    fn expecting_map_key(&self) -> bool {
-        matches!(
-            self.stack.last(),
-            Some(BuilderFrame::Map {
-                pending_key: None,
-                ..
-            })
-        )
-    }
-
-    fn check_anchor_and_tag(
-        &mut self,
-        aid: usize,
-        tag: Option<&yaml_rust2::parser::Tag>,
-        marker: Marker,
-    ) -> bool {
-        if aid != 0 {
-            self.error = Some(format!(
-                "has an anchor at {}; a plan takes no anchors or aliases",
-                format_marker(marker)
-            ));
-            return false;
-        }
-        if tag.is_some() {
-            self.error = Some(format!(
-                "has a tag at {}; a plan takes no tags",
-                format_marker(marker)
-            ));
-            return false;
-        }
-        true
-    }
-
-    fn push_value(&mut self, value: YamlValue) {
-        match self.stack.last_mut() {
-            None => self.docs.push(value),
-            Some(BuilderFrame::Seq(items)) => items.push(value),
-            Some(BuilderFrame::Map {
-                entries,
-                pending_key,
-            }) => {
-                if let Some(key) = pending_key.take() {
-                    entries.insert(key, value);
-                }
-            }
-        }
+        deserializer.deserialize_any(StrictYamlVisitor { path: self.path })
     }
 }
 
-impl MarkedEventReceiver for StrictYamlLoader {
-    fn on_event(&mut self, ev: Event, marker: Marker) {
-        if self.error.is_some() {
-            return;
+struct StrictYamlVisitor {
+    path: Vec<PathSegment>,
+}
+
+impl<'de> Visitor<'de> for StrictYamlVisitor {
+    type Value = YamlValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a strict YAML value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(YamlValue::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(YamlValue::Int(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        match i64::try_from(v) {
+            Ok(i) => Ok(YamlValue::Int(i)),
+            Err(_) => Ok(YamlValue::Float(v as f64)),
         }
-        match ev {
-            Event::StreamStart | Event::StreamEnd | Event::Nothing => {}
-            Event::DocumentStart => {
-                self.doc_count += 1;
-                if self.doc_count > 1 {
-                    self.error = Some(format!(
-                        "has a second document at {}; a plan holds one document",
-                        format_marker(marker)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(YamlValue::Float(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(YamlValue::Str(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+        Ok(YamlValue::Str(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        StrictYamlSeed { path: self.path }.deserialize(deserializer)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+        while let Some(item) = {
+            let mut next_path = self.path.clone();
+            next_path.push(PathSegment::Index(idx));
+            seq.next_element_seed(StrictYamlSeed { path: next_path })?
+        } {
+            items.push(item);
+            idx += 1;
+        }
+        Ok(YamlValue::Seq(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut entries = BTreeMap::new();
+        while let Some(raw_key) = map.next_key_seed(StrictYamlSeed {
+            path: self.path.clone(),
+        })? {
+            let key = match raw_key {
+                YamlValue::Str(s) => s,
+                YamlValue::Null => "null".to_owned(),
+                YamlValue::Bool(b) => b.to_string(),
+                YamlValue::Int(i) => i.to_string(),
+                YamlValue::Float(f) => f.to_string(),
+                YamlValue::Seq(_) | YamlValue::Map(_) => {
+                    return Err(serde::de::Error::custom(
+                        "has a complex key, a mapping or a list; a plan's keys are strings",
                     ));
-                    return;
                 }
-                self.in_document = true;
-            }
-            Event::DocumentEnd => {
-                self.in_document = false;
-            }
-            Event::Alias(_) => {
-                self.error = Some(format!(
-                    "has an alias at {}; a plan takes no anchors or aliases",
-                    format_marker(marker)
+            };
+            if key == "<<" {
+                return Err(serde::de::Error::custom(
+                    "has a merge key, <<; a plan takes no merge keys",
                 ));
             }
-            Event::Scalar(raw, style, aid, tag) => {
-                if !self.check_anchor_and_tag(aid, tag.as_ref(), marker) {
-                    return;
-                }
-                if self.expecting_map_key() {
-                    if style == TScalarStyle::Plain && raw == "<<" {
-                        self.error = Some(format!(
-                            "has a merge key, <<, at {}; a plan takes no merge keys",
-                            format_marker(marker)
-                        ));
-                        return;
-                    }
-                    let key = match style {
-                        TScalarStyle::Plain => match parse_plain_scalar(&raw) {
-                            YamlValue::Str(s) => s,
-                            YamlValue::Null => "null".to_owned(),
-                            YamlValue::Bool(b) => b.to_string(),
-                            YamlValue::Int(i) => i.to_string(),
-                            YamlValue::Float(f) => f.to_string(),
-                            YamlValue::Seq(_) | YamlValue::Map(_) => raw,
-                        },
-                        TScalarStyle::SingleQuoted
-                        | TScalarStyle::DoubleQuoted
-                        | TScalarStyle::Literal
-                        | TScalarStyle::Folded => raw,
-                    };
-                    let mut path = self.current_path();
-                    path.push(PathSegment::Key(key.clone()));
-                    if let Some(BuilderFrame::Map {
-                        entries,
-                        pending_key,
-                    }) = self.stack.last_mut()
-                    {
-                        if entries.contains_key(&key) {
-                            self.error = Some(format!(
-                                "repeats key {} at {}",
-                                path_string(&path),
-                                format_marker(marker)
-                            ));
-                            return;
-                        }
-                        self.key_nodes.push(ParsedKeyNode {
-                            path,
-                            line: marker.line(),
-                        });
-                        *pending_key = Some(key);
-                    }
-                } else {
-                    let value = match style {
-                        TScalarStyle::Plain => parse_plain_scalar(&raw),
-                        TScalarStyle::SingleQuoted
-                        | TScalarStyle::DoubleQuoted
-                        | TScalarStyle::Literal
-                        | TScalarStyle::Folded => YamlValue::Str(raw),
-                    };
-                    self.push_value(value);
-                }
+            let mut next_path = self.path.clone();
+            next_path.push(PathSegment::Key(key.clone()));
+            if entries.contains_key(&key) {
+                return Err(serde::de::Error::custom(format!(
+                    "repeats key {}",
+                    path_string(&next_path)
+                )));
             }
-            Event::SequenceStart(aid, tag) => {
-                if !self.check_anchor_and_tag(aid, tag.as_ref(), marker) {
-                    return;
-                }
-                if self.expecting_map_key() {
-                    self.error = Some(format!(
-                        "has a complex key, a mapping or a list, at {}; a plan's keys are strings",
-                        format_marker(marker)
-                    ));
-                    return;
-                }
-                self.stack.push(BuilderFrame::Seq(Vec::new()));
-            }
-            Event::SequenceEnd => {
-                if let Some(BuilderFrame::Seq(items)) = self.stack.pop() {
-                    self.push_value(YamlValue::Seq(items));
-                }
-            }
-            Event::MappingStart(aid, tag) => {
-                if !self.check_anchor_and_tag(aid, tag.as_ref(), marker) {
-                    return;
-                }
-                if self.expecting_map_key() {
-                    self.error = Some(format!(
-                        "has a complex key, a mapping or a list, at {}; a plan's keys are strings",
-                        format_marker(marker)
-                    ));
-                    return;
-                }
-                self.stack.push(BuilderFrame::Map {
-                    entries: BTreeMap::new(),
-                    pending_key: None,
-                });
-            }
-            Event::MappingEnd => {
-                if let Some(BuilderFrame::Map { entries, .. }) = self.stack.pop() {
-                    self.push_value(YamlValue::Map(entries));
-                }
-            }
+            let value = map.next_value_seed(StrictYamlSeed { path: next_path })?;
+            entries.insert(key, value);
         }
+        Ok(YamlValue::Map(entries))
     }
 }
 
 /// Parses one YAML document strictly, rejecting anchors, aliases, tags, merge
 /// keys, duplicate keys, complex keys, and multiple documents.
 pub fn parse_yaml(text: &str) -> Result<ParsedYaml, String> {
-    let mut loader = StrictYamlLoader::new();
-    let mut parser = Parser::new_from_str(text);
-    if let Err(err) = parser.load(&mut loader, true) {
-        return Err(err.to_string().replace('\n', "; "));
+    check_yaml_hygiene(text)?;
+    let mut docs = serde_yaml_ng::Deserializer::from_str(text);
+    let Some(first) = docs.next() else {
+        return Ok(ParsedYaml {
+            data: YamlValue::Null,
+            key_nodes: Vec::new(),
+        });
+    };
+    let data = StrictYamlSeed { path: Vec::new() }
+        .deserialize(first)
+        .map_err(|err| err.to_string().replace('\n', "; "))?;
+    if docs.next().is_some() {
+        return Err("has a second document; a plan holds one document".to_owned());
     }
-    if let Some(err) = loader.error {
-        return Err(err);
-    }
-    let data = loader.docs.into_iter().next().unwrap_or(YamlValue::Null);
     Ok(ParsedYaml {
         data,
-        key_nodes: loader.key_nodes,
+        key_nodes: scan_block_key_nodes(text),
     })
 }
 
@@ -1090,15 +1146,96 @@ fn root_schema() -> Schema {
             ])),
         ),
         (
-            "auth",
-            Schema::req(SchemaKind::Record(vec![(
-                "secretspec",
-                Schema::req(SchemaKind::Record(vec![
-                    ("file", Schema::opt(SchemaKind::OptionalPath)),
-                    ("profile", Schema::req(SchemaKind::NonEmptyString)),
-                    ("secret", Schema::req(SchemaKind::NonEmptyString)),
-                ])),
-            )])),
+            "plugins",
+            Schema::req(SchemaKind::Record(vec![
+                (
+                    "env",
+                    Schema::opt(SchemaKind::Record(vec![
+                        (
+                            "variables",
+                            Schema::req(SchemaKind::List {
+                                item: Box::new(Schema::req(SchemaKind::NonEmptyString)),
+                                distinct: false,
+                                non_empty: true,
+                            }),
+                        ),
+                        (
+                            "scopes",
+                            Schema::req(SchemaKind::List {
+                                item: Box::new(Schema::req(SchemaKind::Enum(&[
+                                    "standard", "merge",
+                                ]))),
+                                distinct: true,
+                                non_empty: false,
+                            }),
+                        ),
+                        (
+                            "reject-values",
+                            Schema::req(SchemaKind::List {
+                                item: Box::new(Schema::req(SchemaKind::NonEmptyString)),
+                                distinct: false,
+                                non_empty: false,
+                            }),
+                        ),
+                    ])),
+                ),
+                (
+                    "secretspec",
+                    Schema::opt(SchemaKind::Record(vec![
+                        ("file", Schema::opt(SchemaKind::OptionalPath)),
+                        ("secret", Schema::req(SchemaKind::NonEmptyString)),
+                        (
+                            "profiles",
+                            Schema::req(SchemaKind::Record(vec![
+                                ("standard", Schema::req(SchemaKind::NonEmptyString)),
+                                ("merge", Schema::req(SchemaKind::NonEmptyString)),
+                            ])),
+                        ),
+                        ("elevation", Schema::req(SchemaKind::Enum(&["get", "run"]))),
+                    ])),
+                ),
+            ])),
+        ),
+        (
+            "capabilities",
+            Schema::req(SchemaKind::Record(vec![
+                (
+                    "child-credentials",
+                    Schema::req(SchemaKind::List {
+                        item: Box::new(Schema::req(SchemaKind::Enum(&[
+                            "env",
+                            "secretspec",
+                            "none",
+                        ]))),
+                        distinct: true,
+                        non_empty: true,
+                    }),
+                ),
+                (
+                    "nix-access-token",
+                    Schema::req(SchemaKind::List {
+                        item: Box::new(Schema::req(SchemaKind::Enum(&[
+                            "env",
+                            "secretspec",
+                            "none",
+                        ]))),
+                        distinct: true,
+                        non_empty: true,
+                    }),
+                ),
+                (
+                    "preflight",
+                    Schema::req(SchemaKind::List {
+                        item: Box::new(Schema::req(SchemaKind::Enum(&[
+                            "env",
+                            "secretspec",
+                            "none",
+                        ]))),
+                        distinct: true,
+                        non_empty: true,
+                    }),
+                ),
+            ])),
         ),
     ]))
 }
@@ -1779,53 +1916,49 @@ pub fn manifest_file(plan_layer: &Layer, plan_dir: &str, home: &str) -> Option<S
     absolute_path(plan_dir, home, raw)
 }
 
-fn expand_tilde_str(raw: &str, home: &str) -> String {
-    if home.is_empty() {
-        return raw.to_owned();
+/// Extracts the `plugins` and `capabilities` subset of a plan layer as YAML text,
+/// if either top-level key is present.
+#[must_use]
+pub fn extract_auth_yaml(layer: &Layer) -> Option<String> {
+    let map = layer.data.as_map()?;
+    let mut auth_map = BTreeMap::new();
+    for key in ["plugins", "capabilities"] {
+        if let Some(val) = map.get(key) {
+            auth_map.insert(key.to_owned(), val.clone());
+        }
     }
-    if raw == "~" {
-        return home.to_owned();
+    if auth_map.is_empty() {
+        return None;
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let trimmed_home = strip_trailing_slash(home);
-        return format!("{trimmed_home}/{rest}");
-    }
-    raw.to_owned()
+    Some(render_yaml_map(&auth_map, ""))
 }
 
-fn normalize_auth_secretspec(config: &mut YamlValue, home: &str) {
-    if let YamlValue::Map(root) = config
-        && let Some(YamlValue::Map(auth_map)) = root.get_mut("auth")
-        && let Some(YamlValue::Map(ss_map)) = auth_map.get_mut("secretspec")
-    {
-        if let Some(YamlValue::Str(raw_file)) = ss_map.get("file").cloned() {
-            let next = if raw_file.is_empty() {
-                YamlValue::Null
-            } else {
-                YamlValue::Str(expand_tilde_str(&raw_file, home))
-            };
-            ss_map.insert("file".to_owned(), next);
-        }
-        if let Some(YamlValue::Str(raw_profile)) = ss_map.get("profile").cloned() {
-            ss_map.insert(
-                "profile".to_owned(),
-                YamlValue::Str(raw_profile.trim().to_owned()),
-            );
-        }
-        if let Some(YamlValue::Str(raw_secret)) = ss_map.get("secret").cloned() {
-            ss_map.insert(
-                "secret".to_owned(),
-                YamlValue::Str(raw_secret.trim().to_owned()),
-            );
+fn render_yaml_map(map: &BTreeMap<String, YamlValue>, indent: &str) -> String {
+    let mut lines = Vec::new();
+    for (k, v) in map {
+        let head = format!("{indent}{}:", render_value(&YamlValue::Str(k.clone())));
+        match v {
+            YamlValue::Map(child) if !child.is_empty() => {
+                lines.push(head);
+                let child_indent = format!("{indent}  ");
+                lines.push(render_yaml_map(child, &child_indent));
+            }
+            YamlValue::Null
+            | YamlValue::Bool(_)
+            | YamlValue::Int(_)
+            | YamlValue::Float(_)
+            | YamlValue::Str(_)
+            | YamlValue::Seq(_)
+            | YamlValue::Map(_) => {
+                lines.push(format!("{head} {}", render_value(v)));
+            }
         }
     }
+    lines.join("\n")
 }
 
-/// Merges defaults, optional user config, and extra override layers (environment
-/// and CLI flags), validates the schema, and normalizes `auth.secretspec` values.
-///
-/// Unlike [`effective_plan`], this does not require `name` or `repositories` so
-/// `config show` can inspect user/env/CLI configuration without a plan file.
+/// Merges defaults, optional user config, and extra override layers,
+/// and validates the schema without requiring a plan file.
 pub fn effective_config(input: EffectiveConfigInput) -> Result<EffectivePlan, Vec<String>> {
     let defaults = input.defaults.map_err(|e| vec![e])?;
     let user_config = match input.user_config {
@@ -1839,7 +1972,7 @@ pub fn effective_config(input: EffectiveConfigInput) -> Result<EffectivePlan, Ve
     }
     layers.extend(input.extra_layers);
 
-    let (mut config, origins) = merge_layers(&layers);
+    let (config, origins) = merge_layers(&layers);
     let schema_errors = validate_schema(&config);
     if !schema_errors.is_empty() {
         let formatted = schema_errors
@@ -1852,7 +1985,6 @@ pub fn effective_config(input: EffectiveConfigInput) -> Result<EffectivePlan, Ve
         return Err(formatted);
     }
 
-    normalize_auth_secretspec(&mut config, &input.home);
     Ok(EffectivePlan { config, origins })
 }
 
@@ -1968,7 +2100,6 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
         return Err(formatted);
     }
 
-    normalize_auth_secretspec(&mut config, &input.home);
     Ok(EffectivePlan { config, origins })
 }
 
@@ -1980,34 +2111,6 @@ impl EffectivePlan {
     pub fn name(&self) -> &str {
         self.config
             .get_path(&["name"])
-            .and_then(YamlValue::as_str)
-            .unwrap_or("")
-    }
-
-    /// Returns the resolved `auth.secretspec.file` path, if set.
-    #[must_use]
-    pub fn auth_secretspec_file(&self) -> Option<PathBuf> {
-        self.config
-            .get_path(&["auth", "secretspec", "file"])
-            .and_then(YamlValue::as_str)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    }
-
-    /// Returns the resolved `auth.secretspec.profile`.
-    #[must_use]
-    pub fn auth_secretspec_profile(&self) -> &str {
-        self.config
-            .get_path(&["auth", "secretspec", "profile"])
-            .and_then(YamlValue::as_str)
-            .unwrap_or("")
-    }
-
-    /// Returns the resolved `auth.secretspec.secret`.
-    #[must_use]
-    pub fn auth_secretspec_secret(&self) -> &str {
-        self.config
-            .get_path(&["auth", "secretspec", "secret"])
             .and_then(YamlValue::as_str)
             .unwrap_or("")
     }
@@ -2381,46 +2484,14 @@ impl EffectivePlan {
             .collect()
     }
 
-    /// Renders the effective plan as YAML with provenance comments on every leaf.
+    /// Renders the effective plan as clean YAML.
     pub fn show_config(&self) -> String {
-        fn render_map(
-            map: &BTreeMap<String, YamlValue>,
-            origins: &BTreeMap<Vec<PathSegment>, Origin>,
-            path: &[PathSegment],
-            indent: &str,
-        ) -> Vec<String> {
-            map.iter()
-                .flat_map(|(k, v)| {
-                    let mut next_path = path.to_vec();
-                    next_path.push(PathSegment::Key(k.clone()));
-                    let head = format!("{indent}{}:", render_value(&YamlValue::Str(k.clone())));
-                    match v {
-                        YamlValue::Map(child) if !child.is_empty() => {
-                            let child_indent = format!("{indent}  ");
-                            let children = render_map(child, origins, &next_path, &child_indent);
-                            std::iter::once(head).chain(children).collect::<Vec<_>>()
-                        }
-                        YamlValue::Null
-                        | YamlValue::Bool(_)
-                        | YamlValue::Int(_)
-                        | YamlValue::Float(_)
-                        | YamlValue::Str(_)
-                        | YamlValue::Seq(_)
-                        | YamlValue::Map(_) => {
-                            let src = origin_of(origins, &next_path).unwrap_or("unknown");
-                            vec![format!("{head} {}  # {src}", render_value(v))]
-                        }
-                    }
-                })
-                .collect()
-        }
-
-        let lines = self
+        let body = self
             .config
             .as_map()
-            .map(|m| render_map(m, &self.origins, &[], ""))
+            .map(|m| render_yaml_map(m, ""))
             .unwrap_or_default();
-        format!("{}\n", lines.join("\n"))
+        format!("{body}\n")
     }
 }
 

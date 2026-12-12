@@ -127,13 +127,25 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
         );
         assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
 
-        // config show --defaults
+        // config print-default
         let out = cli::run_with_context(
             &[
                 "nix-flake-bump-cascade".to_owned(),
                 "config".to_owned(),
-                "show".to_owned(),
-                "--defaults".to_owned(),
+                "print-default".to_owned(),
+            ],
+            &root.to_string_lossy(),
+            &root.to_string_lossy(),
+            env,
+        );
+        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+        // config check
+        let out = cli::run_with_context(
+            &[
+                "nix-flake-bump-cascade".to_owned(),
+                "config".to_owned(),
+                "check".to_owned(),
             ],
             &root.to_string_lossy(),
             &root.to_string_lossy(),
@@ -613,15 +625,14 @@ fn missing_secretspec_binary_fails_cleanly_when_manifest_exists() {
     );
     assert_eq!(out.exit_code, 1);
     assert!(
-        out.stderr
-            .contains("`secretspec` binary was not found on PATH"),
+        out.stderr.contains("`secretspec` was not found on PATH"),
         "stderr: {}",
         out.stderr
     );
 }
 
 #[test]
-fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
+fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     let dir = TempDir::new().ok();
     let Some(dir) = dir else {
         return;
@@ -641,13 +652,12 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         xdg_config.to_string_lossy().into_owned(),
     )]);
 
-    // 1. config show --defaults prints shipped defaults verbatim.
+    // 1. config print-default prints shipped defaults verbatim.
     let defaults_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
             "config".to_owned(),
-            "show".to_owned(),
-            "--defaults".to_owned(),
+            "print-default".to_owned(),
         ],
         &root_str,
         &home_str,
@@ -659,7 +669,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         nix_flake_bump_cascade::plan_files::DEFAULTS_TEXT
     );
 
-    // 2. Empty / comment-only user config.yaml yields exact shipped defaults.
+    // 2. Empty / comment-only user config.yaml yields valid defaults.
     assert!(fs::write(&user_cfg_path, "# sparse user config\n\n").is_ok());
     let empty_user_out = cli::run_with_context(
         &[
@@ -677,21 +687,17 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         empty_user_out.stderr
     );
     assert!(
-        empty_user_out
-            .stdout
-            .contains("file: null  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"),
+        empty_user_out.stdout.contains("file: null"),
         "stdout:\n{}",
         empty_user_out.stdout
     );
     assert!(
-        empty_user_out.stdout.contains(
-            "profile: default  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"
-        ),
+        empty_user_out.stdout.contains("standard: default"),
         "stdout:\n{}",
         empty_user_out.stdout
     );
 
-    // 3. Sparse user YAML overrides file (with tilde expansion) and profile; secret stays default.
+    // 3. Sparse user YAML overrides file and standard profile; secret stays default.
     assert!(
         fs::write(
             &user_cfg_path,
@@ -699,65 +705,95 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         )
         .is_ok()
     );
+    let check_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "check".to_owned(),
+            "--config".to_owned(),
+            user_cfg_path.to_string_lossy().into_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(check_out.exit_code, 0, "stderr: {}", check_out.stderr);
+
     let user_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
             "config".to_owned(),
             "show".to_owned(),
+            "--config".to_owned(),
+            user_cfg_path.to_string_lossy().into_owned(),
         ],
         &root_str,
         &home_str,
         &base_env,
     );
     assert_eq!(user_out.exit_code, 0, "stderr: {}", user_out.stderr);
-    let expected_user_file = format!("{home_str}/user.toml");
     assert!(
-        user_out.stdout.contains(&format!(
-            "file: {expected_user_file}  # user: {}",
-            user_cfg_path.display()
-        )),
+        user_out.stdout.contains("file: ~/user.toml"),
         "stdout:\n{}",
         user_out.stdout
     );
     assert!(
-        user_out.stdout.contains(&format!(
-            "profile: user-prof  # user: {}",
-            user_cfg_path.display()
-        )),
+        user_out.stdout.contains("standard: user-prof"),
         "stdout:\n{}",
         user_out.stdout
     );
     assert!(
-        user_out.stdout.contains(
-            "secret: GITHUB_TOKEN  # defaults: resources/nix-flake-bump-cascade/defaults.yaml"
-        ),
+        user_out.stdout.contains("secret: GITHUB_TOKEN"),
         "stdout:\n{}",
         user_out.stdout
     );
 
-    // 4. Plan YAML overrides user YAML, Env overrides Plan YAML, CLI overrides Env.
+    // 4. Plan trust-boundary rejects `plugins.secretspec.file` and `capabilities.*` in plan YAML.
     let (plan_path, _) = setup_plan_and_snapshot(root);
-    let plan_with_auth = format!(
-        "{}\nauth:\n  secretspec:\n    file: ~/plan-ss.toml\n",
+    let bad_plan_path = root.join("plan-trust-violation.yaml");
+    let bad_plan_yaml = format!(
+        "{}\nplugins:\n  secretspec:\n    file: ~/plan-ss.toml\n",
         fs::read_to_string(&plan_path).unwrap_or_default()
     );
-    assert!(fs::write(&plan_path, plan_with_auth).is_ok());
+    assert!(fs::write(&bad_plan_path, bad_plan_yaml).is_ok());
+    let trust_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "config".to_owned(),
+            "check".to_owned(),
+            "--plan".to_owned(),
+            bad_plan_path.to_string_lossy().into_owned(),
+        ],
+        &root_str,
+        &home_str,
+        &base_env,
+    );
+    assert_eq!(trust_out.exit_code, 2, "stdout: {}", trust_out.stdout);
+    assert!(
+        trust_out.stderr.contains("trust-granting key"),
+        "stderr: {}",
+        trust_out.stderr
+    );
 
+    // 5. Env (`NIX_FLAKE_BUMP_CASCADE__*`) overrides user YAML; CLI `--set` overrides Env;
+    //    `GIT_MARSHAL_*` env vars are ignored.
     let mut env_with_override = base_env.clone();
     env_with_override.insert(
-        "NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE".to_owned(),
+        "NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD".to_owned(),
         "env-prof".to_owned(),
+    );
+    env_with_override.insert(
+        "GIT_MARSHAL_AUTH_SECRETSPEC_SECRET".to_owned(),
+        "IGNORED_CROSS_TOOL_SECRET".to_owned(),
     );
 
     let layered_out = cli::run_with_context(
         &[
             "nix-flake-bump-cascade".to_owned(),
-            "--secretspec-secret".to_owned(),
-            "CLI_TOKEN".to_owned(),
+            "--set".to_owned(),
+            "plugins.secretspec.secret=CLI_TOKEN".to_owned(),
             "config".to_owned(),
             "show".to_owned(),
-            "--plan".to_owned(),
-            plan_path.clone(),
         ],
         &root_str,
         &home_str,
@@ -765,87 +801,23 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
     );
     assert_eq!(layered_out.exit_code, 0, "stderr: {}", layered_out.stderr);
     assert!(
-        layered_out.stdout.contains(&format!(
-            "file: {home_str}/plan-ss.toml  # plan: {plan_path}"
-        )),
+        layered_out.stdout.contains("standard: env-prof"),
         "stdout:\n{}",
         layered_out.stdout
     );
     assert!(
-        layered_out
-            .stdout
-            .contains("profile: env-prof  # env: NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE"),
+        layered_out.stdout.contains("secret: CLI_TOKEN"),
         "stdout:\n{}",
         layered_out.stdout
     );
     assert!(
-        layered_out
-            .stdout
-            .contains("secret: CLI_TOKEN  # cli: --secretspec-secret"),
+        !layered_out.stdout.contains("IGNORED_CROSS_TOOL_SECRET"),
         "stdout:\n{}",
         layered_out.stdout
     );
 
-    // 5. Explicit unsetting via CLI `--secretspec-file ""` and plan `file: null`.
-    let unset_cli_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--secretspec-file".to_owned(),
-            String::new(),
-            "config".to_owned(),
-            "show".to_owned(),
-            "--plan".to_owned(),
-            plan_path.clone(),
-        ],
-        &root_str,
-        &home_str,
-        &base_env,
-    );
-    assert_eq!(
-        unset_cli_out.exit_code, 0,
-        "stderr: {}",
-        unset_cli_out.stderr
-    );
-    assert!(
-        unset_cli_out
-            .stdout
-            .contains("file: null  # cli: --secretspec-file"),
-        "stdout:\n{}",
-        unset_cli_out.stdout
-    );
-
-    let plan_unset_path = root.join("plan-unset.yaml");
-    let plan_unset_yaml = fs::read_to_string(&plan_path)
-        .unwrap_or_default()
-        .replace("file: ~/plan-ss.toml", "file: null");
-    assert!(fs::write(&plan_unset_path, plan_unset_yaml).is_ok());
-    let unset_plan_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_unset_path.to_string_lossy().into_owned(),
-            "--show-config".to_owned(),
-        ],
-        &root_str,
-        &home_str,
-        &base_env,
-    );
-    assert_eq!(
-        unset_plan_out.exit_code, 0,
-        "stderr: {}",
-        unset_plan_out.stderr
-    );
-    assert!(
-        unset_plan_out.stdout.contains(&format!(
-            "file: null  # plan: {}",
-            plan_unset_path.display()
-        )),
-        "stdout:\n{}",
-        unset_plan_out.stdout
-    );
-
-    // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml without CLI flags.
+    // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml, rejects inherited
+    //    `GH_TOKEN=credentinel-placeholder`, and strips `GH_TOKEN` when injecting `GITHUB_TOKEN`.
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
     let ss_log = root.join("secretspec-xdg.log");
@@ -865,6 +837,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
     );
 
     let (plain_plan_path, _) = setup_plan_and_snapshot(root);
+    let expected_user_file = format!("{home_str}/user.toml");
     let mut live_env = base_env.clone();
     live_env.insert(
         "PATH".to_owned(),
@@ -874,6 +847,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
             std::env::var("PATH").unwrap_or_default()
         ),
     );
+    live_env.insert("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned());
     live_env.insert(
         "SECRETSPEC_STUB_LOG".to_owned(),
         ss_log.to_string_lossy().into_owned(),
@@ -913,7 +887,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         "ss_calls: {ss_calls}"
     );
 
-    // 7. Unknown key in XDG user config.yaml fails with exit 2 and nearest-key suggestion.
+    // 7. Unknown key in XDG user config.yaml fails `config check` and `config show` with exit 2.
     assert!(
         fs::write(
             &user_cfg_path,
@@ -925,7 +899,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
         &[
             "nix-flake-bump-cascade".to_owned(),
             "config".to_owned(),
-            "show".to_owned(),
+            "check".to_owned(),
         ],
         &root_str,
         &home_str,
@@ -933,14 +907,7 @@ fn xdg_user_yaml_config_precedence_tilde_unset_and_cli_override() {
     );
     assert_eq!(bad_out.exit_code, 2, "stdout: {}", bad_out.stdout);
     assert!(
-        bad_out.stderr.contains("auth.secretspec.profil"),
-        "stderr: {}",
-        bad_out.stderr
-    );
-    assert!(
-        bad_out
-            .stderr
-            .contains("the nearest is auth.secretspec.profile"),
+        bad_out.stderr.contains("profil"),
         "stderr: {}",
         bad_out.stderr
     );

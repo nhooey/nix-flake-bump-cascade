@@ -1,16 +1,15 @@
 //! Effectful shell that loads the embedded shipped `defaults.yaml`, optional
-//! XDG user `config.yaml`, an optional plan file (with `repositories-from`),
-//! and environment / CLI auth overrides, handing their texts to the pure
-//! `crate::plan` module.
+//! XDG user `config.yaml` (via `cli-plugin-config`), an optional plan file
+//! (with `repositories-from`), and environment / CLI `--set` overrides.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::auth::{self, AuthFlags};
-use crate::plan::{
-    self, EffectiveConfigInput, EffectivePlan, EffectivePlanInput, Layer, YamlValue,
-};
+use cli_plugin_config::NamedYaml;
+
+use crate::auth::{self, AuthConfig};
+use crate::plan::{self, EffectivePlan, EffectivePlanInput, Layer, YamlValue};
 
 /// The shipped `defaults.yaml` embedded at compile time.
 pub const DEFAULTS_TEXT: &str = include_str!("../resources/nix-flake-bump-cascade/defaults.yaml");
@@ -34,137 +33,39 @@ fn file_layer(label: &str, path: &str) -> Result<Layer, String> {
 /// Returns `${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml`.
 #[must_use]
 pub fn user_config_path(env: &BTreeMap<String, String>, home: &str) -> Option<PathBuf> {
-    let home_dir = (!home.is_empty()).then(|| Path::new(home));
-    let xdg = env
-        .get("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(Path::new);
-    auth::user_config_path(xdg, home_dir)
+    auth::user_config_path(env, home)
 }
 
-/// Reads the optional XDG user `config.yaml` into a sparse `Layer` if present.
-pub fn load_user_config_layer(
-    env: &BTreeMap<String, String>,
-    home: &str,
-) -> Option<Result<Layer, String>> {
-    let path = user_config_path(env, home)?;
-    if !path.exists() {
-        return None;
-    }
-    let path_str = path.to_string_lossy().into_owned();
-    let label = format!("user: {path_str}");
-    if !path.is_file() {
-        return Some(Err(format!("{label}: is not a regular file")));
-    }
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) => return Some(Err(format!("{label}: {e}"))),
-    };
-    Some(plan::read_sparse_layer(&label, &text, Some(path_str)))
-}
-
-fn single_auth_secretspec_layer(source: String, key: &str, value: YamlValue) -> Layer {
-    Layer {
-        source,
-        path: None,
-        data: YamlValue::Map(BTreeMap::from([(
-            "auth".to_owned(),
-            YamlValue::Map(BTreeMap::from([(
-                "secretspec".to_owned(),
-                YamlValue::Map(BTreeMap::from([(key.to_owned(), value)])),
-            )])),
-        )])),
-    }
-}
-
-/// Builds environment-variable and CLI-flag override layers for `auth.secretspec.*`.
-#[must_use]
-pub fn auth_override_layers(env: &BTreeMap<String, String>, flags: &AuthFlags) -> Vec<Layer> {
-    let mut layers = Vec::new();
-
-    for (key, primary_var, fallback_var) in [
-        (
-            "file",
-            "NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_FILE",
-            "GIT_MARSHAL_AUTH_SECRETSPEC_FILE",
-        ),
-        (
-            "profile",
-            "NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_PROFILE",
-            "GIT_MARSHAL_AUTH_SECRETSPEC_PROFILE",
-        ),
-        (
-            "secret",
-            "NIX_FLAKE_BUMP_CASCADE_AUTH_SECRETSPEC_SECRET",
-            "GIT_MARSHAL_AUTH_SECRETSPEC_SECRET",
-        ),
-    ] {
-        if let Some(val) = env.get(primary_var) {
-            layers.push(single_auth_secretspec_layer(
-                format!("env: {primary_var}"),
-                key,
-                YamlValue::Str(val.clone()),
-            ));
-        } else if let Some(val) = env.get(fallback_var) {
-            layers.push(single_auth_secretspec_layer(
-                format!("env: {fallback_var}"),
-                key,
-                YamlValue::Str(val.clone()),
-            ));
-        }
-    }
-
-    if let Some(file) = &flags.secretspec_file {
-        layers.push(single_auth_secretspec_layer(
-            "cli: --secretspec-file".to_owned(),
-            "file",
-            YamlValue::Str(file.to_string_lossy().into_owned()),
-        ));
-    }
-    if let Some(profile) = &flags.secretspec_profile {
-        layers.push(single_auth_secretspec_layer(
-            "cli: --secretspec-profile".to_owned(),
-            "profile",
-            YamlValue::Str(profile.clone()),
-        ));
-    }
-    if let Some(secret) = &flags.secretspec_secret {
-        layers.push(single_auth_secretspec_layer(
-            "cli: --secretspec-secret".to_owned(),
-            "secret",
-            YamlValue::Str(secret.clone()),
-        ));
-    }
-
-    layers
-}
-
-/// Loads and validates the effective configuration without a plan file
-/// (`Defaults -> User config.yaml -> Environment -> CLI flags`).
-pub fn load_config(
+/// Loads and validates `AuthConfig` without a plan file via `cli-plugin-config`
+/// (`defaults -> user config.yaml (or --config) -> NIX_FLAKE_BUMP_CASCADE__* env -> --set`).
+pub fn load_auth_config(
     home: &str,
     env: &BTreeMap<String, String>,
-    flags: &AuthFlags,
-) -> Result<EffectivePlan, Vec<String>> {
-    plan::effective_config(EffectiveConfigInput {
-        defaults: defaults_layer(),
-        user_config: load_user_config_layer(env, home),
-        extra_layers: auth_override_layers(env, flags),
-        home: home.to_owned(),
-    })
+    explicit_config: Option<&Path>,
+    cli_sets: &[String],
+) -> Result<AuthConfig, Vec<String>> {
+    auth::load_auth_config(home, env, explicit_config, None, cli_sets).map(|loaded| loaded.value)
+}
+
+fn auth_config_as_layer(auth_config: &AuthConfig) -> Result<Layer, Vec<String>> {
+    let yaml = serde_yaml_ng::to_string(auth_config).map_err(|e| vec![e.to_string()])?;
+    plan::read_layer("auth", &yaml, None).map_err(|e| vec![e])
 }
 
 /// Loads and validates `plan_file` (resolved relative to `cwd`, with `~`
-/// expanded against `home`) over shipped defaults, optional XDG user
-/// `config.yaml`, any `repositories-from` manifest file, and environment / CLI
-/// auth overrides.
-pub fn load_plan_with_context(
+/// expanded against `home`) together with the `cli-plugin-config` [`AuthConfig`].
+///
+/// Enforces the plan-file trust boundary (rejecting `capabilities.*`,
+/// `plugins.*.file`, `plugins.credentinel.*`, and `plugins.env.reject-values`
+/// inside plan files).
+pub fn load_plan_with_auth(
     cwd: &str,
     home: &str,
     env: &BTreeMap<String, String>,
-    flags: &AuthFlags,
+    explicit_config: Option<&Path>,
+    cli_sets: &[String],
     plan_file: &str,
-) -> Result<EffectivePlan, Vec<String>> {
+) -> Result<(EffectivePlan, AuthConfig), Vec<String>> {
     let Some(plan_path) = plan::absolute_path(cwd, home, plan_file) else {
         return Err(vec![format!(
             "plan: {} must be a path",
@@ -172,31 +73,41 @@ pub fn load_plan_with_context(
         )]);
     };
     let plan_layer = file_layer("plan", &plan_path);
+
+    let plan_auth_owned = plan_layer
+        .as_ref()
+        .ok()
+        .and_then(|layer| plan::extract_auth_yaml(layer).map(|yaml| (layer.source.clone(), yaml)));
+    let plan_auth_named = plan_auth_owned
+        .as_ref()
+        .map(|(label, yaml)| NamedYaml { label, yaml });
+
+    let auth_config =
+        auth::load_auth_config(home, env, explicit_config, plan_auth_named, cli_sets)?.value;
+
     let manifest_layer = plan_layer.as_ref().ok().and_then(|layer| {
         let plan_dir = plan::parent_dir(&plan_path);
         plan::manifest_file(layer, &plan_dir, home)
             .map(|manifest_path| file_layer("repositories-from", &manifest_path))
     });
 
-    plan::effective_plan(EffectivePlanInput {
+    let auth_layer = auth_config_as_layer(&auth_config)?;
+    let effective = plan::effective_plan(EffectivePlanInput {
         defaults: defaults_layer(),
-        user_config: load_user_config_layer(env, home),
+        user_config: None,
         plan: plan_layer,
         manifest: manifest_layer,
-        extra_layers: auth_override_layers(env, flags),
+        extra_layers: vec![auth_layer],
         plan_path,
         home: home.to_owned(),
-    })
+    })?;
+
+    Ok((effective, auth_config))
 }
 
-/// Loads and validates `plan_file` with an empty environment and no CLI auth
+/// Loads and validates `plan_file` with an empty environment and no CLI
 /// overrides (convenience wrapper used by tests and offline helpers).
 pub fn load_plan(cwd: &str, home: &str, plan_file: &str) -> Result<EffectivePlan, Vec<String>> {
-    load_plan_with_context(
-        cwd,
-        home,
-        &BTreeMap::new(),
-        &AuthFlags::default(),
-        plan_file,
-    )
+    load_plan_with_auth(cwd, home, &BTreeMap::new(), None, &[], plan_file)
+        .map(|(effective, _)| effective)
 }

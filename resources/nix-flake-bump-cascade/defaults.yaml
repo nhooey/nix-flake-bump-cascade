@@ -10,10 +10,10 @@
 # YAML reads an unquoted yes, no, on or off as a boolean, an unquoted number
 # such as 2024 as a number, and a bare ~ as null, so quote such a string.
 # Repository names, "owner/name", compare without case everywhere.
-# `nix-flake-bump-cascade config show --defaults` (or `plan --show-defaults`)
+# `nix-flake-bump-cascade config print-default` (or `plan --show-defaults`)
 # prints this file; `nix-flake-bump-cascade config show` (or
-# `plan --plan <file> --show-config`) prints the effective merged config, each
-# value with the layer it came from.
+# `plan --plan <file> --show-config`) prints the effective merged YAML config;
+# `nix-flake-bump-cascade config check` validates the effective config.
 # Sparse user-level overrides live in
 # ${XDG_CONFIG_HOME:-~/.config}/nix-flake-bump-cascade/config.yaml.
 
@@ -143,22 +143,46 @@ limits:
 merge:
   # The command as a list of arguments, over {list}, the merge list's path,
   # and {report}, the path of the report the command writes.
-  # null: disable wave merging (`run --merge` is a usage error).
-  command: [git-merge-train, --from, "{list}", --report, "{report}"]
+  # null: disable wave merging (`run --merge` is a usage error until configured).
+  command: null
   # The command's working directory, relative to the plan file's folder or
   # starting with "~/".
   cwd: .
 
-# Authentication settings for online GitHub API and Nix flake operations.
-# Secret values are never stored here; SecretSpec resolves them at runtime.
-auth:
-  # SecretSpec configuration used when GH_TOKEN and GITHUB_TOKEN are unset.
+# Authentication plugins available to this build. Setting a plugin to null
+# removes a shipped default.
+plugins:
+  # Tokens already present in the process environment.
+  env:
+    # Environment variables read in order.
+    variables: [GH_TOKEN, GITHUB_TOKEN]
+    # Scopes these tokens may serve (`standard` only).
+    scopes: [standard]
+    # Placeholder values rejected as non-tokens (such as Credentinel's placeholder).
+    reject-values: [credentinel-placeholder]
+  # SecretSpec CLI, invoked from PATH.
   secretspec:
-    # Path to a SecretSpec TOML file, absolute or starting with "~/".
-    # null or "": unset, falling back to secretspec.toml and
-    # ${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml.
+    # Path to a SecretSpec TOML manifest, absolute or starting with "~/".
+    # null: auto-discover ./secretspec.toml when it declares the secret under
+    # the profile, then ${XDG_CONFIG_HOME:-~/.config}/secretspec/github.toml.
     file: null
-    # SecretSpec profile to read when resolving the GitHub token.
-    profile: default
     # SecretSpec secret key name to read.
     secret: GITHUB_TOKEN
+    # Profile names per scope.
+    profiles:
+      # Profile used for standard operations.
+      standard: default
+      # Profile used for merge operations.
+      merge: pull-request-merge
+    # Elevation mode for merge-scope commands ("get" or "run").
+    elevation: get
+
+# Ordered list of plugins tried for each capability. Each list replaces the
+# default whole; use `[none]` to opt into anonymous access explicitly.
+capabilities:
+  # Child processes (`gh api`, `git push`, `git-marshal sync`, check commands).
+  child-credentials: [env, secretspec]
+  # Nix flake fetchers (`nix flake update`, `nix flake lock`).
+  nix-access-token: [env, secretspec]
+  # Read-only readiness checks.
+  preflight: [secretspec]
