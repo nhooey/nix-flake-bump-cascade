@@ -367,6 +367,26 @@ fn parse_snapshot_steps(ev: &Value) -> Vec<SnapshotStep> {
         .unwrap_or_default()
 }
 
+/// Extracts `FoldStep` descriptors from the latest `snapshot` event in `events`,
+/// or returns `None` if no `snapshot` event has been recorded yet.
+pub fn latest_snapshot_steps(events: &[Value]) -> Option<Vec<FoldStep>> {
+    let last_snapshot = events
+        .iter()
+        .rev()
+        .find(|ev| ev.get("event").and_then(Value::as_str) == Some("snapshot"))?;
+    let steps = parse_snapshot_steps(last_snapshot)
+        .into_iter()
+        .map(|s| FoldStep {
+            id: s.id,
+            needs: Vec::new(),
+            repository: s.repository,
+            branch: s.branch,
+            targets: s.targets,
+        })
+        .collect();
+    Some(steps)
+}
+
 struct Epoch<'a> {
     steps: Option<Vec<SnapshotStep>>,
     events: Vec<&'a Value>,

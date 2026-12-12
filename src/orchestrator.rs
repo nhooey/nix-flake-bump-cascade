@@ -286,7 +286,7 @@ fn record_phase_started(
     phase: &str,
     me: &RunIdentity,
     worktree: Option<&Path>,
-) {
+) -> Result<(), String> {
     let mut ev = json!({
         "event": "phase",
         "step": step_id,
@@ -301,7 +301,9 @@ fn record_phase_started(
             Value::String(wt.to_string_lossy().into_owned()),
         );
     }
-    let _ = journal::append(&files.journal, &ev);
+    journal::append(&files.journal, &ev)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn record_phase_done(
@@ -310,7 +312,7 @@ fn record_phase_done(
     phase: &str,
     commit: Option<&str>,
     log: Option<&Path>,
-) {
+) -> Result<(), String> {
     let mut ev = json!({
         "event": "phase",
         "step": step_id,
@@ -328,7 +330,9 @@ fn record_phase_done(
             );
         }
     }
-    let _ = journal::append(&files.journal, &ev);
+    journal::append(&files.journal, &ev)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn record_failed(
@@ -338,8 +342,8 @@ fn record_failed(
     phase: &str,
     reason: &str,
     log: &Path,
-) {
-    let _ = journal::append(
+) -> Result<(), String> {
+    journal::append(
         &files.journal,
         &json!({
             "event": "failed",
@@ -349,7 +353,17 @@ fn record_failed(
             "reason": reason,
             "log": log.to_string_lossy(),
         }),
-    );
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn fail_phase(files: &RunFiles, step_id: &str, kind: &str, phase: &str, err: String) -> String {
+    let log = write_phase_log(files, step_id, phase, &err);
+    match record_failed(files, step_id, kind, phase, &err, &log) {
+        Ok(()) => err,
+        Err(jerr) => format!("{err}; failed to record failure in journal: {jerr}"),
+    }
 }
 
 /// Executes one ready step through worktree creation, `nix flake update`,
@@ -397,29 +411,49 @@ pub fn execute_step_with_env(
     let worktree = step_worktree_path(&checkout, plan.name(), step.number);
 
     // 1. worktree phase
-    record_phase_started(files, &step.id, "worktree", me, Some(&worktree));
-    if !worktree.exists() {
-        let _ = run_cmd_capture(
+    record_phase_started(files, &step.id, "worktree", me, Some(&worktree))?;
+    if let Err(err) = run_cmd_capture(
+        "git",
+        &["fetch", "origin", &repo_entry.default_branch],
+        &checkout,
+    ) {
+        return Err(fail_phase(files, &step.id, "conflict", "worktree", err));
+    }
+    let wt_str = worktree.to_string_lossy().into_owned();
+    let base_ref = format!("origin/{}", repo_entry.default_branch);
+    if worktree.exists() {
+        let remove_res = run_cmd_capture(
             "git",
-            &["fetch", "origin", &repo_entry.default_branch],
+            &["worktree", "remove", "--force", &wt_str],
             &checkout,
         );
-        let wt_str = worktree.to_string_lossy().into_owned();
-        let base_ref = format!("origin/{}", repo_entry.default_branch);
-        if let Err(err) = run_cmd_capture(
-            "git",
-            &["worktree", "add", "-B", &step.branch, &wt_str, &base_ref],
-            &checkout,
-        ) {
-            let log = write_phase_log(files, &step.id, "worktree", &err);
-            record_failed(files, &step.id, "conflict", "worktree", &err, &log);
-            return Err(err);
+        if worktree.exists() {
+            if let Err(rm_err) = fs::remove_dir_all(&worktree) {
+                let err = match remove_res {
+                    Err(wt_err) => {
+                        format!(
+                            "{wt_err}; failed to remove {}: {rm_err}",
+                            worktree.display()
+                        )
+                    }
+                    Ok(_) => format!("failed to remove {}: {rm_err}", worktree.display()),
+                };
+                return Err(fail_phase(files, &step.id, "conflict", "worktree", err));
+            }
+            let _ = run_cmd_capture("git", &["worktree", "prune"], &checkout);
         }
     }
-    record_phase_done(files, &step.id, "worktree", None, None);
+    if let Err(err) = run_cmd_capture(
+        "git",
+        &["worktree", "add", "-B", &step.branch, &wt_str, &base_ref],
+        &checkout,
+    ) {
+        return Err(fail_phase(files, &step.id, "conflict", "worktree", err));
+    }
+    record_phase_done(files, &step.id, "worktree", None, None)?;
 
     // 2. update phase
-    record_phase_started(files, &step.id, "update", me, Some(&worktree));
+    record_phase_started(files, &step.id, "update", me, Some(&worktree))?;
     let mut update_output = String::new();
     for sf in &step.flakes {
         let flake_dir = if sf.dir == "." {
@@ -446,17 +480,15 @@ pub fn execute_step_with_env(
         match run_cmd_capture_with_env("nix", &arg_refs, &flake_dir, child_env) {
             Ok(out) => update_output.push_str(&out),
             Err(err) => {
-                let log = write_phase_log(files, &step.id, "update", &err);
-                record_failed(files, &step.id, "update", "update", &err, &log);
-                return Err(err);
+                return Err(fail_phase(files, &step.id, "update", "update", err));
             }
         }
     }
     let update_log = write_phase_log(files, &step.id, "update", &update_output);
-    record_phase_done(files, &step.id, "update", None, Some(&update_log));
+    record_phase_done(files, &step.id, "update", None, Some(&update_log))?;
 
     // 3. check phase (bounded by state root's check slots)
-    record_phase_started(files, &step.id, "check", me, Some(&worktree));
+    record_phase_started(files, &step.id, "check", me, Some(&worktree))?;
     let check_cmd = plan.check_command(&step.repository);
     let check_res =
         state_folder::with_check_slot(checks_root, state_folder::MACHINE_CHECKS, |_| {
@@ -478,23 +510,19 @@ pub fn execute_step_with_env(
     match check_res {
         None => {
             let msg = "no check slot available".to_owned();
-            let log = write_phase_log(files, &step.id, "check", &msg);
-            record_failed(files, &step.id, "check", "check", &msg, &log);
-            return Err(msg);
+            return Err(fail_phase(files, &step.id, "check", "check", msg));
         }
         Some(Err(err)) => {
-            let log = write_phase_log(files, &step.id, "check", &err);
-            record_failed(files, &step.id, "check", "check", &err, &log);
-            return Err(err);
+            return Err(fail_phase(files, &step.id, "check", "check", err));
         }
         Some(Ok(out)) => {
             let check_log = write_phase_log(files, &step.id, "check", &out);
-            record_phase_done(files, &step.id, "check", None, Some(&check_log));
+            record_phase_done(files, &step.id, "check", None, Some(&check_log))?;
         }
     }
 
     // 4. commit phase
-    record_phase_started(files, &step.id, "commit", me, Some(&worktree));
+    record_phase_started(files, &step.id, "commit", me, Some(&worktree))?;
     let lock_paths: Vec<String> = step
         .flakes
         .iter()
@@ -511,32 +539,33 @@ pub fn execute_step_with_env(
         add_args.push(p.as_str());
     }
     if let Err(err) = run_cmd_capture("git", &add_args, &worktree) {
-        let log = write_phase_log(files, &step.id, "commit", &err);
-        record_failed(files, &step.id, "update", "commit", &err, &log);
-        return Err(err);
+        return Err(fail_phase(files, &step.id, "update", "commit", err));
     }
     let commit_msg = render_commit_message(plan, step);
     if let Err(err) = run_cmd_capture("git", &["commit", "-m", &commit_msg], &worktree) {
-        let log = write_phase_log(files, &step.id, "commit", &err);
-        record_failed(files, &step.id, "update", "commit", &err, &log);
-        return Err(err);
+        return Err(fail_phase(files, &step.id, "update", "commit", err));
     }
-    let commit_sha = run_cmd_capture("git", &["rev-parse", "HEAD"], &worktree)
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_default();
-    record_phase_done(files, &step.id, "commit", Some(&commit_sha), None);
+    let commit_sha = match run_cmd_capture("git", &["rev-parse", "HEAD"], &worktree) {
+        Ok(s) => s.trim().to_owned(),
+        Err(err) => {
+            return Err(fail_phase(files, &step.id, "update", "commit", err));
+        }
+    };
+    record_phase_done(files, &step.id, "commit", Some(&commit_sha), None)?;
 
     // 5. push phase
-    record_phase_started(files, &step.id, "push", me, Some(&worktree));
-    if let Err(err) = run_cmd_capture("git", &["push", "origin", &step.branch], &worktree) {
-        let log = write_phase_log(files, &step.id, "push", &err);
-        record_failed(files, &step.id, "push", "push", &err, &log);
-        return Err(err);
+    record_phase_started(files, &step.id, "push", me, Some(&worktree))?;
+    if let Err(err) = run_cmd_capture(
+        "git",
+        &["push", "--force-with-lease", "origin", &step.branch],
+        &worktree,
+    ) {
+        return Err(fail_phase(files, &step.id, "push", "push", err));
     }
-    record_phase_done(files, &step.id, "push", Some(&commit_sha), None);
+    record_phase_done(files, &step.id, "push", Some(&commit_sha), None)?;
 
     // 6. pr phase (delegated to `git-marshal sync`)
-    record_phase_started(files, &step.id, "pr", me, Some(&worktree));
+    record_phase_started(files, &step.id, "pr", me, Some(&worktree))?;
     match run_git_marshal_sync_with_env(
         &worktree,
         &step.repository,
@@ -547,8 +576,8 @@ pub fn execute_step_with_env(
     ) {
         Ok(pr_res) => {
             let pr_log = write_phase_log(files, &step.id, "pr", &pr_res.output);
-            record_phase_done(files, &step.id, "pr", Some(&commit_sha), Some(&pr_log));
-            let _ = journal::append(
+            record_phase_done(files, &step.id, "pr", Some(&commit_sha), Some(&pr_log))?;
+            journal::append(
                 &files.journal,
                 &json!({
                     "event": "opened",
@@ -557,14 +586,11 @@ pub fn execute_step_with_env(
                     "commit": commit_sha,
                     "url": pr_res.url,
                 }),
-            );
+            )
+            .map_err(|e| e.to_string())?;
             Ok(pr_res)
         }
-        Err(err) => {
-            let log = write_phase_log(files, &step.id, "pr", &err);
-            record_failed(files, &step.id, "pr", "pr", &err, &log);
-            Err(err)
-        }
+        Err(err) => Err(fail_phase(files, &step.id, "pr", "pr", err)),
     }
 }
 
@@ -792,11 +818,28 @@ pub fn run_cascade_with_env(
         }
 
         // Re-read journal and fold final states
-        let final_events = journal::read_events(&files.journal)
-            .map(|r| r.events)
-            .unwrap_or_default();
-        let final_states =
-            step_states::step_states(&fsteps, &final_events, None).unwrap_or_default();
+        let final_events = match journal::load(&files.journal, |w| {
+            stderr.push_str(&format!("{w}\n"));
+        }) {
+            Ok(evs) => evs,
+            Err(err) => {
+                return RunOutcome {
+                    exit_code: 1,
+                    stdout,
+                    stderr: format!("{stderr}{err}\n"),
+                };
+            }
+        };
+        let final_states = match step_states::step_states(&fsteps, &final_events, None) {
+            Ok(states) => states,
+            Err(err) => {
+                return RunOutcome {
+                    exit_code: 1,
+                    stdout,
+                    stderr: format!("{stderr}{err}\n"),
+                };
+            }
+        };
 
         // Collect opened PRs whose needs are all merged/skipped for merge-list.txt
         let merge_entries: Vec<(String, i64)> = derivation
@@ -843,9 +886,11 @@ pub fn run_cascade_with_env(
         }
 
         let any_failed = final_states.values().any(|s| s.state == "failed");
-        let all_done = final_states
-            .values()
-            .all(|s| matches!(s.state.as_str(), "merged" | "skipped"));
+        let all_done = derivation.steps.iter().all(|step| {
+            final_states
+                .get(&step.id)
+                .is_some_and(|s| matches!(s.state.as_str(), "merged" | "skipped"))
+        });
         let exit_code = if any_failed {
             10
         } else if all_done {

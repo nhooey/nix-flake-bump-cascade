@@ -209,6 +209,10 @@ pub struct DriftFinding {
     pub expected: String,
 }
 
+fn short_rev(rev: &str) -> String {
+    rev.chars().take(12).collect()
+}
+
 /// Combined convergence audit report over one or more `flake.lock` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
@@ -245,7 +249,7 @@ impl AuditReport {
                     .iter()
                     .map(|n| {
                         let rev = n.locked.as_deref().unwrap_or("none");
-                        let short = if rev.len() > 12 { &rev[..12] } else { rev };
+                        let short = short_rev(rev);
                         format!("{} ({short})", n.key)
                     })
                     .collect();
@@ -267,16 +271,8 @@ impl AuditReport {
                     .map(|r| format!("#{r}"))
                     .unwrap_or_default();
                 let locked = d.locked.as_deref().unwrap_or("none");
-                let short_locked = if locked.len() > 12 {
-                    &locked[..12]
-                } else {
-                    locked
-                };
-                let short_expected = if d.expected.len() > 12 {
-                    &d.expected[..12]
-                } else {
-                    &d.expected
-                };
+                let short_locked = short_rev(locked);
+                let short_expected = short_rev(&d.expected);
                 out.push_str(&format!(
                     "  {} [{}] ({}): {}{ref_label} locked {short_locked}, expected {short_expected}\n",
                     d.repository, d.dir, d.node_key, d.target_repo
@@ -586,5 +582,42 @@ mod tests {
         assert_eq!(report.drift.len(), 1);
         assert_eq!(report.drift[0].node_key, "nixpkgs_2");
         assert!(!report.is_clean());
+    }
+
+    #[test]
+    fn format_human_handles_non_ascii_revisions_without_panicking() {
+        let report = AuditReport {
+            flakes_checked: 1,
+            duplicates: vec![DuplicateNodeFinding {
+                repository: "octo/app".to_owned(),
+                dir: ".".to_owned(),
+                target_repo: "NixOS/nixpkgs".to_owned(),
+                git_ref: None,
+                nodes: vec![
+                    NodeEntry {
+                        key: "nixpkgs".to_owned(),
+                        locked: Some("a\u{1F600}bcdefghijklmno".to_owned()),
+                    },
+                    NodeEntry {
+                        key: "nixpkgs_2".to_owned(),
+                        locked: Some("日本語リビジョン文字列テスト".to_owned()),
+                    },
+                ],
+            }],
+            drift: vec![DriftFinding {
+                repository: "octo/app".to_owned(),
+                dir: ".".to_owned(),
+                node_key: "nixpkgs".to_owned(),
+                target_repo: "NixOS/nixpkgs".to_owned(),
+                git_ref: None,
+                locked: Some("αβγδεζηθικλμνξ".to_owned()),
+                expected: "日本語期待リビジョン文字列".to_owned(),
+            }],
+        };
+
+        let formatted = report.format_human();
+        assert!(formatted.contains("a\u{1F600}bcdefghijk"));
+        assert!(formatted.contains("αβγδεζηθικλμ"));
+        assert!(formatted.contains("日本語期待リビジョン文字"));
     }
 }

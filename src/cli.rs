@@ -717,25 +717,19 @@ pub fn run_with_context(
                     }
                 };
             let files = state_folder::run_files(&state_root, effective.name());
-            match journal::append(
-                &files.journal,
+            mutate_step_journal(
+                &files,
+                &plan_file,
+                effective.name(),
+                "skip",
+                &step,
                 &json!({
                     "event": "skipped",
                     "step": step,
                     "reason": reason,
                 }),
-            ) {
-                Ok(_) => CliOutput {
-                    exit_code: 0,
-                    stdout: format!("skipped {step}\n"),
-                    stderr: String::new(),
-                },
-                Err(err) => CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{err}\n"),
-                },
-            }
+                format!("skipped {step}\n"),
+            )
         }
         Command::Retry {
             step,
@@ -753,24 +747,18 @@ pub fn run_with_context(
                     }
                 };
             let files = state_folder::run_files(&state_root, effective.name());
-            match journal::append(
-                &files.journal,
+            mutate_step_journal(
+                &files,
+                &plan_file,
+                effective.name(),
+                "retry",
+                &step,
                 &json!({
                     "event": "retried",
                     "step": step,
                 }),
-            ) {
-                Ok(_) => CliOutput {
-                    exit_code: 0,
-                    stdout: format!("retried {step}\n"),
-                    stderr: String::new(),
-                },
-                Err(err) => CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{err}\n"),
-                },
-            }
+                format!("retried {step}\n"),
+            )
         }
         Command::Verify {
             plan: plan_file,
@@ -1068,6 +1056,90 @@ pub fn run_with_context(
                     },
                 }
             }
+        },
+    }
+}
+
+fn mutate_step_journal(
+    files: &state_folder::RunFiles,
+    plan_file: &str,
+    plan_name: &str,
+    command: &str,
+    step: &str,
+    event: &Value,
+    success_stdout: String,
+) -> CliOutput {
+    let locked = state_folder::with_run_lock(files, plan_file, command, || {
+        let mut warnings = Vec::new();
+        let events = match journal::load(&files.journal, |w| warnings.push(w.to_owned())) {
+            Ok(evs) => evs,
+            Err(err) => {
+                return CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{err}\n"),
+                };
+            }
+        };
+        let Some(snapshot_steps) = step_states::latest_snapshot_steps(&events) else {
+            return CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!(
+                    "no snapshot recorded in journal for plan \"{plan_name}\"; cannot {command} unknown step \"{step}\"\n"
+                ),
+            };
+        };
+        let states = match step_states::step_states(&snapshot_steps, &events, None) {
+            Ok(s) => s,
+            Err(err) => {
+                return CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{err}\n"),
+                };
+            }
+        };
+        let Some(current) = states.get(step) else {
+            return CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!("unknown step \"{step}\" in plan \"{plan_name}\"\n"),
+            };
+        };
+        if current.state == "merged" {
+            return CliOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: format!(
+                    "step \"{step}\" is already merged; cannot {command} a merged step\n"
+                ),
+            };
+        }
+        match journal::append(&files.journal, event) {
+            Ok(_) => CliOutput {
+                exit_code: 0,
+                stdout: success_stdout,
+                stderr: if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", warnings.join("\n"))
+                },
+            },
+            Err(err) => CliOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("{err}\n"),
+            },
+        }
+    });
+
+    match locked {
+        Ok(out) => out,
+        Err(err) => CliOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!("{err}\n"),
         },
     }
 }

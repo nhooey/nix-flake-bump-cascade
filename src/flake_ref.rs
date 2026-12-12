@@ -70,7 +70,11 @@ fn owner_and_name(path: &str) -> Option<String> {
 /// `https://github.com/octo/widgets.git?ref=main&dir=sub` into a GitHub
 /// repository reference, returning `None` when it does not name one.
 pub fn parse_git_url(raw_url: &str) -> Option<ParsedGitUrl> {
-    let stripped = if raw_url.len() >= 4 && raw_url[..4].eq_ignore_ascii_case("git+") {
+    let stripped = if raw_url
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"git+"))
+    {
         &raw_url[4..]
     } else {
         raw_url
@@ -275,5 +279,12 @@ mod tests {
         for case in cases {
             assert_eq!(repository(&case), None, "{case}");
         }
+    }
+
+    #[test]
+    fn parse_git_url_handles_non_ascii_without_panicking() {
+        assert_eq!(parse_git_url("a\u{1F600}bc"), None);
+        assert_eq!(parse_git_url("日本語/test"), None);
+        assert_eq!(parse_git_url("ééé"), None);
     }
 }
