@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use nix_flake_bump_cascade::cli;
+use nix_flake_bump_cascade::{cli, journal, plan_files, state_folder, steps};
 use tempfile::TempDir;
 
 const SECRETSPEC_GITHUB_TOKEN_TOML: &str =
@@ -93,6 +93,25 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
             trap_log.to_string_lossy().into_owned(),
         ),
     ]);
+
+    // Seed a snapshot event so `skip` and `retry` validate against recorded steps.
+    let loaded_plan =
+        plan_files::load_plan(&root.to_string_lossy(), &root.to_string_lossy(), &plan_path);
+    assert!(loaded_plan.is_ok());
+    let snap_val: serde_json::Value =
+        serde_json::from_str(AUTH_SNAPSHOT_JSON).unwrap_or(serde_json::Value::Null);
+    if let Ok(eff) = loaded_plan {
+        let deriv = steps::derive_steps(&eff, &snap_val);
+        let sroot = state_folder::state_root(&empty_env);
+        let files = state_folder::run_files(&sroot, eff.name());
+        assert!(
+            journal::append(
+                &files.journal,
+                &nix_flake_bump_cascade::orchestrator::snapshot_event(&deriv)
+            )
+            .is_ok()
+        );
+    }
 
     for env in [&empty_env, &trap_env] {
         // plan --show-defaults

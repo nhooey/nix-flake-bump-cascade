@@ -146,8 +146,7 @@ fn same_repo(a: &str, b: &str) -> bool {
 
 fn short_rev(rev: Option<&str>) -> String {
     match rev {
-        Some(r) if r.len() > 12 => r[..12].to_owned(),
-        Some(r) => r.to_owned(),
+        Some(r) => r.chars().take(12).collect(),
         None => "null".to_owned(),
     }
 }
@@ -1314,4 +1313,20 @@ pub fn as_data(derivation: &Derivation) -> Value {
         "cut": derivation.cut,
         "unreachable": derivation.unreachable,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_rev_handles_non_ascii_without_panicking() {
+        assert_eq!(short_rev(None), "null");
+        assert_eq!(short_rev(Some("abc")), "abc");
+        assert_eq!(short_rev(Some("αβγδεζηθικλμνξ")), "αβγδεζηθικλμ");
+        assert_eq!(
+            short_rev(Some("a\u{1F600}bcdefghijklmno")),
+            "a\u{1F600}bcdefghijk"
+        );
+    }
 }
