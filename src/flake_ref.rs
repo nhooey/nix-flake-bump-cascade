@@ -205,12 +205,12 @@ mod tests {
         assert_eq!(
             repository(&json!({
                 "type": "git",
-                "url": "ssh://git@github.com/octo/legal-skills",
+                "url": "ssh://git@github.com/octo/sample-skills",
                 "ref": "refs/heads/master"
             })),
             Some(FlakeRef {
                 ref_type: "git".to_owned(),
-                repository: "octo/legal-skills".to_owned(),
+                repository: "octo/sample-skills".to_owned(),
                 git_ref: Some("master".to_owned()),
                 dir: ".".to_owned(),
             })
