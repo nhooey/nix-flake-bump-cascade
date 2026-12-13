@@ -21,6 +21,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    cli-plugins = {
+      url = "github:nhooey/cli-plugins";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        flake-parts.follows = "flake-parts";
+        systems.follows = "systems";
+      };
+    };
+
     crane.url = "github:ipetkov/crane";
 
     treefmt-nix = {
@@ -62,44 +71,35 @@
 
           # Include `resources/` and `test/resources/` alongside Cargo sources so
           # `include_str!` and offline integration tests have their fixtures.
-          src = lib.cleanSourceWith {
-            src = ./.;
-            filter =
-              path: type:
-              (craneLib.filterCargoSources path type)
-              || (builtins.match ".*/resources/.*" path != null)
-              || (builtins.match ".*/resources$" path != null)
-              || (builtins.match ".*/test/resources/.*" path != null)
-              || (builtins.match ".*/test/resources$" path != null)
-              || (builtins.match ".*/test$" path != null);
-          };
-
-          commonArgs = {
+          craneChecks = inputs.cli-plugins.lib.mkCraneChecks {
+            inherit pkgs lib craneLib;
+            root = ./.;
             pname = "nix-flake-bump-cascade";
             version = crateVersion;
-            inherit src;
-            strictDeps = true;
-          };
-
-          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-
-          package = craneLib.buildPackage (
-            commonArgs
-            // {
-              inherit cargoArtifacts;
-              doCheck = false;
+            extraFilesets = [
+              ./resources
+              ./test/resources
+            ];
+            extraPackageArgs = {
               meta = {
                 description = "Flake-input bump cascade DAG orchestrator across Nix repositories";
                 license = lib.licenses.mit;
                 mainProgram = "nix-flake-bump-cascade";
               };
-            }
-          );
+            };
+            extraNextestArgs = {
+              nativeCheckInputs = [
+                pkgs.git
+                pkgs.jq
+                (pkgs.lib.getBin pkgs.nix)
+              ];
+            };
+          };
         in
         {
           packages = {
-            nix-flake-bump-cascade = package;
-            default = package;
+            nix-flake-bump-cascade = craneChecks.package;
+            default = craneChecks.package;
           };
 
           checks = {
@@ -110,25 +110,9 @@
               version = crateVersion;
             };
 
-            crate-tests = craneLib.cargoTest (
-              commonArgs
-              // {
-                inherit cargoArtifacts;
-                nativeCheckInputs = [
-                  pkgs.git
-                  pkgs.jq
-                  (pkgs.lib.getBin pkgs.nix)
-                ];
-              }
-            );
+            crate-tests = craneChecks.nextest;
 
-            crate-clippy = craneLib.cargoClippy (
-              commonArgs
-              // {
-                inherit cargoArtifacts;
-                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              }
-            );
+            crate-clippy = craneChecks.clippy;
           };
 
           treefmt = {
@@ -150,6 +134,7 @@
           devshells.default = {
             packages = [
               pkgs.cargo
+              pkgs.cargo-nextest
               pkgs.clippy
               pkgs.git
               pkgs.jq
