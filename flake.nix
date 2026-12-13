@@ -18,7 +18,19 @@
     # skill source inputs.
     agent-skills-nix = {
       url = "github:nhooey/agent-skills-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
+      inputs = {
+        nixpkgs.follows = "nixpkgs";
+        systems.follows = "systems";
+        flake-parts.follows = "flake-parts";
+        treefmt-nix.follows = "treefmt-nix";
+        document-skills.inputs = {
+          nixpkgs.follows = "nixpkgs";
+          systems.follows = "systems";
+          flake-parts.follows = "flake-parts";
+          treefmt-nix.follows = "treefmt-nix";
+          agent-skills-nix.follows = "agent-skills-nix";
+        };
+      };
     };
 
     cli-plugins = {
