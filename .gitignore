@@ -4,7 +4,7 @@
 /.direnv/
 /target/
 
-# Project-scope skill installs, symlinks into the Nix store, not source.
+# Project-scope skill installs reconciled from `.agents/skills.yaml`.
 /.agents/skills/
 /.claude/skills/
 /.claude/settings.local.json
