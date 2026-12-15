@@ -9,6 +9,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::consumers;
 use crate::convergence::PinMap;
 use crate::journal;
 use crate::plan::EffectivePlan;
@@ -477,7 +478,16 @@ pub fn execute_step_with_env(
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match run_cmd_capture_with_env("nix", &arg_refs, &flake_dir, child_env) {
-            Ok(out) => update_output.push_str(&out),
+            Ok(out) => {
+                if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
+                    let msg = consumers::format_stale_follows_error(
+                        &format!("{} ({})", step.repository, sf.dir),
+                        &warnings,
+                    );
+                    return Err(fail_phase(files, &step.id, "update", "update", msg));
+                }
+                update_output.push_str(&out);
+            }
             Err(err) => {
                 return Err(fail_phase(files, &step.id, "update", "update", err));
             }
@@ -500,6 +510,12 @@ pub fn execute_step_with_env(
                 };
                 let out =
                     run_cmd_capture_with_env("bash", &["-c", &check_cmd], &flake_dir, child_env)?;
+                if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
+                    return Err(consumers::format_stale_follows_error(
+                        &format!("{} ({})", step.repository, sf.dir),
+                        &warnings,
+                    ));
+                }
                 combined.push_str(&out);
             }
             Ok::<String, String>(combined)
