@@ -642,6 +642,11 @@ pub fn format_status(
             if let Some(ref reason) = s.reason {
                 extras.push(format!("reason={reason}"));
             }
+            if let Some(ref blockers) = s.blocked_by
+                && !blockers.is_empty()
+            {
+                extras.push(format!("blocked-by={}", blockers.join(",")));
+            }
         }
         if extras.is_empty() {
             out.push_str(&format!("{} ({}): {label}\n", step.id, step.branch));
@@ -718,6 +723,35 @@ pub fn run_cascade_with_env(
     marshal_bin: &str,
     child_env: &BTreeMap<String, String>,
 ) -> RunOutcome {
+    run_cascade_with_lane(
+        plan,
+        plan_file,
+        snapshot,
+        pins,
+        steps::CascadeLane::All,
+        state_root,
+        merge,
+        dry_run,
+        marshal_bin,
+        child_env,
+    )
+}
+
+/// Runs the cascade wave executor with explicit `CascadeLane`, reference-lock
+/// pins, and child environment overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cascade_with_lane(
+    plan: &EffectivePlan,
+    plan_file: &str,
+    snapshot: &Value,
+    pins: &PinMap,
+    lane: steps::CascadeLane,
+    state_root: &Path,
+    merge: bool,
+    dry_run: bool,
+    marshal_bin: &str,
+    child_env: &BTreeMap<String, String>,
+) -> RunOutcome {
     let probs = steps::snapshot_problems(snapshot);
     if !probs.is_empty() {
         return RunOutcome {
@@ -726,7 +760,7 @@ pub fn run_cascade_with_env(
             stderr: format!("{}\n", probs.join("\n")),
         };
     }
-    let derivation = steps::derive_steps_with_pins(plan, snapshot, pins);
+    let derivation = steps::derive_steps_with_options(plan, snapshot, pins, lane);
     if !derivation.errors.is_empty() {
         return RunOutcome {
             exit_code: 1,
@@ -855,6 +889,22 @@ pub fn run_cascade_with_env(
                 };
             }
         };
+
+        for step in &derivation.steps {
+            if let Some(st) = final_states.get(&step.id)
+                && st.state == "blocked"
+            {
+                let blockers = st
+                    .blocked_by
+                    .as_deref()
+                    .map(|b| b.join(", "))
+                    .unwrap_or_default();
+                stderr.push_str(&format!(
+                    "pruned {} (blocked by {blockers}); continuing independent branches\n",
+                    step.id
+                ));
+            }
+        }
 
         // Collect opened PRs whose needs are all merged/skipped for merge-list.txt
         let merge_entries: Vec<(String, i64)> = derivation

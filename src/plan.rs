@@ -893,6 +893,34 @@ pub fn is_relative_directory(s: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
+/// Normalizes an `extra-locks` entry — either a relative flake directory
+/// (e.g. `"."`, `"dev"`, `"templates/rust"`) or a relative `flake.lock` path
+/// (e.g. `"flake.lock"`, `"./dev/flake.lock"`, `"templates/rust/flake.lock"`) —
+/// into a canonical relative flake directory (`"."` for root).
+pub fn normalize_lock_dir(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let mut s = raw;
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s = strip_trailing_slash(s);
+    if s.is_empty() || s == "." || s == "flake.lock" {
+        return Some(".".to_owned());
+    }
+    let dir = s.strip_suffix("/flake.lock").unwrap_or(s);
+    let dir = strip_trailing_slash(dir);
+    if dir.is_empty() || dir == "." {
+        return Some(".".to_owned());
+    }
+    is_relative_directory(dir).then(|| dir.to_owned())
+}
+
+fn is_lock_path(s: &str) -> bool {
+    normalize_lock_dir(s).is_some()
+}
+
 fn strip_trailing_slash(s: &str) -> &str {
     s.strip_suffix('/').unwrap_or(s)
 }
@@ -970,6 +998,7 @@ enum SchemaKind {
     Owner,
     InputName,
     Directory,
+    LockPath,
     IgnorePath,
     Path,
     OptionalPath,
@@ -983,6 +1012,7 @@ enum SchemaKind {
 struct Schema {
     kind: SchemaKind,
     nullable: bool,
+    optional: bool,
 }
 
 impl Schema {
@@ -990,6 +1020,7 @@ impl Schema {
         Self {
             kind,
             nullable: false,
+            optional: false,
         }
     }
 
@@ -997,7 +1028,13 @@ impl Schema {
         Self {
             kind,
             nullable: true,
+            optional: false,
         }
+    }
+
+    fn optional(mut self) -> Self {
+        self.optional = true;
+        self
     }
 }
 
@@ -1020,6 +1057,11 @@ fn root_schema() -> Schema {
         distinct: true,
         non_empty: false,
     });
+    let lock_paths = Schema::req(SchemaKind::List {
+        item: Box::new(Schema::req(SchemaKind::LockPath)),
+        distinct: true,
+        non_empty: false,
+    });
     Schema::req(SchemaKind::Record(vec![
         ("name", Schema::opt(SchemaKind::RunName)),
         (
@@ -1029,12 +1071,14 @@ fn root_schema() -> Schema {
                 val: Box::new(Schema::req(SchemaKind::Record(vec![
                     ("checkout", Schema::req(SchemaKind::Path)),
                     ("default-branch", Schema::req(SchemaKind::Branch)),
+                    ("extra-locks", lock_paths.clone().optional()),
                 ]))),
             }),
         ),
         ("repositories-from", Schema::opt(SchemaKind::Path)),
         ("flakes", per_repository(Schema::req(SchemaKind::Flakes))),
         ("skip-flakes", per_repository(directories)),
+        ("extra-locks", per_repository(lock_paths)),
         (
             "inputs",
             Schema::req(SchemaKind::Record(vec![
@@ -1123,6 +1167,23 @@ fn root_schema() -> Schema {
                     Schema::req(SchemaKind::Template(&["input", "old", "new", "compare"])),
                 ),
             ])),
+        ),
+        (
+            "audit",
+            Schema::req(SchemaKind::Record(vec![(
+                "allow-inputs",
+                Schema::req(SchemaKind::List {
+                    item: Box::new(Schema::req(SchemaKind::Record(vec![
+                        ("repository", Schema::opt(SchemaKind::Repository).optional()),
+                        ("dir", Schema::opt(SchemaKind::Directory).optional()),
+                        ("node", Schema::opt(SchemaKind::NonEmptyString).optional()),
+                        ("input", Schema::opt(SchemaKind::Repository).optional()),
+                        ("reason", Schema::opt(SchemaKind::NonEmptyString).optional()),
+                    ]))),
+                    distinct: true,
+                    non_empty: false,
+                }),
+            )])),
         ),
         (
             "limits",
@@ -1267,6 +1328,7 @@ pub fn record_paths() -> Vec<Vec<String>> {
             | SchemaKind::Owner
             | SchemaKind::InputName
             | SchemaKind::Directory
+            | SchemaKind::LockPath
             | SchemaKind::IgnorePath
             | SchemaKind::Path
             | SchemaKind::OptionalPath
@@ -1282,6 +1344,9 @@ pub fn record_paths() -> Vec<Vec<String>> {
 fn identity_key(schema: &Schema, v: &YamlValue) -> String {
     match (&schema.kind, v) {
         (SchemaKind::Repository | SchemaKind::Owner, YamlValue::Str(s)) => s.to_ascii_lowercase(),
+        (SchemaKind::LockPath, YamlValue::Str(s)) => {
+            normalize_lock_dir(s).unwrap_or_else(|| s.clone())
+        }
         (SchemaKind::IgnorePath, YamlValue::Str(s)) => strip_trailing_slash(s).to_owned(),
         (SchemaKind::Record(fields), YamlValue::Map(m)) => {
             let parts: Vec<String> = fields
@@ -1327,6 +1392,10 @@ fn check_string_kind(
         SchemaKind::Directory => check(
             is_relative_directory,
             "a directory relative to the repository's top, \".\" for the top",
+        ),
+        SchemaKind::LockPath => check(
+            is_lock_path,
+            "a relative flake directory or flake.lock path, \".\" for the top",
         ),
         SchemaKind::IgnorePath => check(is_ignore_path, "a path relative to the repository's top"),
         SchemaKind::Path => check(is_path_str, "a path"),
@@ -1412,19 +1481,18 @@ fn check_value(schema: &Schema, v: &YamlValue, path: &[PathSegment]) -> Vec<Vali
                         blame_plan: false,
                     }
                 });
-            let missing_errors =
-                fields
-                    .iter()
-                    .filter(|(k, _)| !map.contains_key(*k))
-                    .map(|(k, _)| {
-                        let mut err_path = path.to_vec();
-                        err_path.push(PathSegment::Key((*k).to_owned()));
-                        ValidationError {
-                            path: err_path,
-                            message: "is missing".to_owned(),
-                            blame_plan: false,
-                        }
-                    });
+            let missing_errors = fields
+                .iter()
+                .filter(|(k, sub)| !sub.optional && !map.contains_key(*k))
+                .map(|(k, _)| {
+                    let mut err_path = path.to_vec();
+                    err_path.push(PathSegment::Key((*k).to_owned()));
+                    ValidationError {
+                        path: err_path,
+                        message: "is missing".to_owned(),
+                        blame_plan: false,
+                    }
+                });
             let child_errors = fields.iter().flat_map(|(k, sub)| {
                 map.get(*k).map_or_else(Vec::new, |sub_v| {
                     let mut child_path = path.to_vec();
@@ -1616,6 +1684,7 @@ fn check_value(schema: &Schema, v: &YamlValue, path: &[PathSegment]) -> Vec<Vali
         | SchemaKind::Owner
         | SchemaKind::InputName
         | SchemaKind::Directory
+        | SchemaKind::LockPath
         | SchemaKind::IgnorePath
         | SchemaKind::Path
         | SchemaKind::OptionalPath
@@ -1725,7 +1794,7 @@ fn check_references(config: &YamlValue) -> Vec<ValidationError> {
         }
     };
 
-    for section in ["flakes", "skip-flakes", "check"] {
+    for section in ["flakes", "skip-flakes", "extra-locks", "check"] {
         if let Some(overrides) = config
             .get_path(&[section, "repositories"])
             .and_then(YamlValue::as_map)
@@ -1861,6 +1930,33 @@ fn check_references(config: &YamlValue) -> Vec<ValidationError> {
                         });
                     }
                 }
+            }
+        }
+    }
+
+    if let Some(allow_inputs) = config
+        .get_path(&["audit", "allow-inputs"])
+        .and_then(YamlValue::as_seq)
+    {
+        for (i, entry) in allow_inputs.iter().enumerate() {
+            let has_node = entry
+                .get_path(&["node"])
+                .and_then(YamlValue::as_str)
+                .is_some();
+            let has_input = entry
+                .get_path(&["input"])
+                .and_then(YamlValue::as_str)
+                .is_some();
+            if !has_node && !has_input {
+                errors.push(ValidationError {
+                    path: vec![
+                        PathSegment::Key("audit".to_owned()),
+                        PathSegment::Key("allow-inputs".to_owned()),
+                        PathSegment::Index(i),
+                    ],
+                    message: "must set at least one of \"node\" or \"input\"".to_owned(),
+                    blame_plan: false,
+                });
             }
         }
     }
@@ -2193,6 +2289,13 @@ impl EffectivePlan {
         })
     }
 
+    pub fn allows_input_type(&self, ref_type: &str) -> bool {
+        self.config
+            .get_path(&["inputs", "types"])
+            .and_then(YamlValue::as_seq)
+            .is_some_and(|allowed| allowed.iter().any(|t| t.as_str() == Some(ref_type)))
+    }
+
     pub fn edge_repository(&self, ref_type: &str, repository: &str) -> Option<EdgeRepository> {
         let renamed = self.rewrite(repository);
         let lookup_name = renamed
@@ -2305,6 +2408,84 @@ impl EffectivePlan {
                     .iter()
                     .filter_map(YamlValue::as_str)
                     .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns deduplicated, normalized extra flake lock directories configured
+    /// for `repo` via top-level `extra-locks` and/or `repositories.<repo>.extra-locks`.
+    pub fn extra_locks(&self, repo: &str) -> Vec<String> {
+        let mut dirs = BTreeSet::new();
+        let top_val = self
+            .config
+            .get_path(&["extra-locks", "repositories"])
+            .and_then(YamlValue::as_map)
+            .and_then(|m| by_repository(m, repo))
+            .or_else(|| self.config.get_path(&["extra-locks", "default"]));
+        if let Some(items) = top_val.and_then(YamlValue::as_seq) {
+            for item in items.iter().filter_map(YamlValue::as_str) {
+                if let Some(norm) = normalize_lock_dir(item) {
+                    dirs.insert(norm);
+                }
+            }
+        }
+        let repo_val = self
+            .config
+            .get_path(&["repositories"])
+            .and_then(YamlValue::as_map)
+            .and_then(|m| by_repository(m, repo))
+            .and_then(|entry| entry.get_path(&["extra-locks"]));
+        if let Some(items) = repo_val.and_then(YamlValue::as_seq) {
+            for item in items.iter().filter_map(YamlValue::as_str) {
+                if let Some(norm) = normalize_lock_dir(item) {
+                    dirs.insert(norm);
+                }
+            }
+        }
+        dirs.into_iter().collect()
+    }
+
+    /// Returns the declarative `audit.allow-inputs` rules from the effective plan.
+    pub fn audit_allow_inputs(&self) -> Vec<crate::convergence::AuditAllowEntry> {
+        self.config
+            .get_path(&["audit", "allow-inputs"])
+            .and_then(YamlValue::as_seq)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let repository = item
+                            .get_path(&["repository"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
+                        let dir = item
+                            .get_path(&["dir"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
+                        let node = item
+                            .get_path(&["node"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
+                        let input = item
+                            .get_path(&["input"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
+                        let reason = item
+                            .get_path(&["reason"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
+                        if node.is_none() && input.is_none() {
+                            return None;
+                        }
+                        Some(crate::convergence::AuditAllowEntry {
+                            repository,
+                            dir,
+                            node,
+                            input,
+                            reason,
+                        })
+                    })
                     .collect()
             })
             .unwrap_or_default()

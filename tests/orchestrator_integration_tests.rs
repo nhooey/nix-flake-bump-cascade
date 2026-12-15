@@ -963,3 +963,277 @@ repositories:
         "locked skip/retry calls must not modify journal.jsonl"
     );
 }
+
+#[test]
+fn dag_isolated_blocker_continuation_advances_independent_branches() {
+    let Ok(dir) = TempDir::new() else {
+        return;
+    };
+    let root = dir.path();
+
+    let make_dep_lock = |dep_repo: &str, dep_rev: &str| {
+        json!({
+            "nodes": {
+                "root": { "inputs": { "dep": "dep" } },
+                "dep": {
+                    "original": { "type": "github", "owner": "octo", "repo": dep_repo },
+                    "locked": {
+                        "type": "github",
+                        "owner": "octo",
+                        "repo": dep_repo,
+                        "rev": dep_rev,
+                        "lastModified": 1_700_000_000,
+                        "narHash": "sha256-AAAA"
+                    }
+                }
+            },
+            "root": "root",
+            "version": 7
+        })
+    };
+
+    let init_repo = |name: &str, lock_val: &serde_json::Value| {
+        let bare = root.join("origin").join(format!("{name}.git"));
+        let checkout = root.join("checkouts").join(name);
+        assert!(fs::create_dir_all(&bare).is_ok());
+        assert!(fs::create_dir_all(&checkout).is_ok());
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&checkout, &["init", "-b", "main"]);
+        run_git(
+            &checkout,
+            &["remote", "add", "origin", &bare.to_string_lossy()],
+        );
+        assert!(
+            fs::write(
+                checkout.join("flake.lock"),
+                serde_json::to_string_pretty(lock_val).unwrap_or_default()
+            )
+            .is_ok()
+        );
+        run_git(&checkout, &["add", "flake.lock"]);
+        run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
+        run_git(&checkout, &["push", "-u", "origin", "main"]);
+        checkout
+    };
+
+    let base_lock = json!({ "nodes": { "root": {} }, "root": "root", "version": 7 });
+    let lib_a_lock = make_dep_lock("base", "0000000000000000000000000000000000000000");
+    let lib_b_lock = make_dep_lock("base", "0000000000000000000000000000000000000000");
+    let app_a_lock = make_dep_lock("lib-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let app_b_lock = make_dep_lock("lib-b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+
+    let base_co = init_repo("base", &base_lock);
+    let lib_a_co = init_repo("lib-a", &lib_a_lock);
+    let lib_b_co = init_repo("lib-b", &lib_b_lock);
+    let app_a_co = init_repo("app-a", &app_a_lock);
+    let app_b_co = init_repo("app-b", &app_b_lock);
+
+    let bin_dir = root.join("bin");
+    assert!(fs::create_dir_all(&bin_dir).is_ok());
+
+    // Stub `nix` that modifies flake.lock so `git commit` has a real diff.
+    let nix_stub = bin_dir.join("nix");
+    write_executable(&nix_stub, "#!/bin/sh\nprintf '\\n' >> flake.lock\nexit 0\n");
+
+    // Stub `git-marshal` that returns a unique PR number per repo.
+    let marshal_stub = bin_dir.join("git-marshal");
+    write_executable(
+        &marshal_stub,
+        "#!/bin/sh\nrepo=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--repo\" ]; then repo=\"$2\"; shift 2; else shift; fi\ndone\ncase \"$repo\" in\n  *lib-b*) echo \"created: https://github.com/octo/lib-b/pull/11\" ;;\n  *app-b*) echo \"created: https://github.com/octo/app-b/pull/12\" ;;\n  *) echo \"created: https://github.com/$repo/pull/99\" ;;\nesac\n",
+    );
+
+    // `octo/lib-a` fails its check; all other repos pass.
+    let plan_path = root.join("plan.yaml");
+    assert!(
+        fs::write(
+            &plan_path,
+            format!(
+                r#"name: dag-isolation
+repositories:
+  octo/base:
+    checkout: {}
+    default-branch: main
+  octo/lib-a:
+    checkout: {}
+    default-branch: main
+  octo/lib-b:
+    checkout: {}
+    default-branch: main
+  octo/app-a:
+    checkout: {}
+    default-branch: main
+  octo/app-b:
+    checkout: {}
+    default-branch: main
+check:
+  default: "true"
+  repositories:
+    octo/lib-a: "echo check failed >&2; exit 1"
+"#,
+                base_co.display(),
+                lib_a_co.display(),
+                lib_b_co.display(),
+                app_a_co.display(),
+                app_b_co.display(),
+            )
+        )
+        .is_ok()
+    );
+
+    let snapshot_path = root.join("snapshot.json");
+    let snapshot = json!({
+        "repositories": {
+            "octo/base": {
+                "tip": "1111111111111111111111111111111111111111",
+                "flakes": { ".": base_lock }
+            },
+            "octo/lib-a": {
+                "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "flakes": { ".": lib_a_lock }
+            },
+            "octo/lib-b": {
+                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "flakes": { ".": lib_b_lock }
+            },
+            "octo/app-a": {
+                "tip": "cccccccccccccccccccccccccccccccccccccccc",
+                "flakes": { ".": app_a_lock }
+            },
+            "octo/app-b": {
+                "tip": "dddddddddddddddddddddddddddddddddddddddd",
+                "flakes": { ".": app_b_lock }
+            }
+        },
+        "compares": [
+            {
+                "repository": "octo/base",
+                "base": "0000000000000000000000000000000000000000",
+                "head": "1111111111111111111111111111111111111111",
+                "files": ["default.nix"]
+            }
+        ]
+    });
+    assert!(
+        fs::write(
+            &snapshot_path,
+            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
+        )
+        .is_ok()
+    );
+
+    let state_home = root.join("state");
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let env = BTreeMap::from([
+        (
+            "XDG_STATE_HOME".to_owned(),
+            state_home.to_string_lossy().into_owned(),
+        ),
+        (
+            "GIT_MARSHAL_BIN".to_owned(),
+            marshal_stub.to_string_lossy().into_owned(),
+        ),
+        (
+            "PATH".to_owned(),
+            format!("{}:{base_path}", bin_dir.display()),
+        ),
+        ("GITHUB_TOKEN".to_owned(), "test-token".to_owned()),
+        ("GIT_AUTHOR_NAME".to_owned(), "Test".to_owned()),
+        ("GIT_AUTHOR_EMAIL".to_owned(), "test@example.com".to_owned()),
+        ("GIT_COMMITTER_NAME".to_owned(), "Test".to_owned()),
+        (
+            "GIT_COMMITTER_EMAIL".to_owned(),
+            "test@example.com".to_owned(),
+        ),
+    ]);
+
+    // Wave 1: octo/lib-a~1 fails check, octo/app-a~1 is pruned (blocked), while independent octo/lib-b~1 advances and opens PR #11.
+    let wave1 = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "run".to_owned(),
+            "--plan".to_owned(),
+            plan_path.to_string_lossy().into_owned(),
+            "--snapshot".to_owned(),
+            snapshot_path.to_string_lossy().into_owned(),
+        ],
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+    );
+    assert_eq!(wave1.exit_code, 10, "stderr: {}", wave1.stderr);
+    assert!(
+        wave1.stdout.contains("opened octo/lib-b~1"),
+        "expected independent branch octo/lib-b~1 to open PR; stdout: {}",
+        wave1.stdout
+    );
+    assert!(
+        wave1.stderr.contains("pruned octo/app-a~1"),
+        "expected dependent octo/app-a~1 to be pruned; stderr: {}",
+        wave1.stderr
+    );
+
+    let sroot = state_folder::state_root(&env);
+    let files = state_folder::run_files(&sroot, "dag-isolation");
+    let merge_list = fs::read_to_string(&files.merge_list).unwrap_or_default();
+    assert_eq!(merge_list.trim(), "octo/lib-b#11");
+
+    // Record merge of octo/lib-b~1 and run Wave 2: octo/app-b~1 advances while octo/app-a~1 stays blocked.
+    assert!(
+        journal::append(
+            &files.journal,
+            &json!({
+                "event": "merged",
+                "step": "octo/lib-b~1",
+                "pr": 11,
+                "merge-commit": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            })
+        )
+        .is_ok()
+    );
+
+    let wave2 = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "run".to_owned(),
+            "--plan".to_owned(),
+            plan_path.to_string_lossy().into_owned(),
+            "--snapshot".to_owned(),
+            snapshot_path.to_string_lossy().into_owned(),
+        ],
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+    );
+    assert_eq!(wave2.exit_code, 10, "stderr: {}", wave2.stderr);
+    assert!(
+        wave2.stdout.contains("opened octo/app-b~1"),
+        "expected independent round-2 step octo/app-b~1 to advance; stdout: {}",
+        wave2.stdout
+    );
+
+    let status_out = cli::run_with_context(
+        &[
+            "nix-flake-bump-cascade".to_owned(),
+            "status".to_owned(),
+            "--plan".to_owned(),
+            plan_path.to_string_lossy().into_owned(),
+            "--snapshot".to_owned(),
+            snapshot_path.to_string_lossy().into_owned(),
+        ],
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+    );
+    assert_eq!(status_out.exit_code, 0, "stderr: {}", status_out.stderr);
+    assert!(
+        status_out.stdout.contains("octo/app-a~1")
+            && status_out.stdout.contains("blocked-by=octo/lib-a~1"),
+        "expected status to show blocked-by for octo/app-a~1; stdout:\n{}",
+        status_out.stdout
+    );
+    assert!(
+        status_out.stdout.contains("octo/app-b~1") && status_out.stdout.contains("opened"),
+        "expected status to show octo/app-b~1 opened; stdout:\n{}",
+        status_out.stdout
+    );
+}

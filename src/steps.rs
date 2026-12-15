@@ -11,6 +11,21 @@ use crate::convergence::PinMap;
 use crate::lock;
 use crate::plan::{self, EffectivePlan, FlakeDirsConfig, StepBranchInput, YamlValue};
 
+/// Cascade lane selector controlling whether first-party manifest edges,
+/// external baselines, or both are bumped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum CascadeLane {
+    /// Bump both first-party manifest inputs and pinned external baselines (default).
+    #[default]
+    All,
+    /// Bump only first-party manifest inputs while freezing external baselines.
+    FirstParty,
+    /// Bump only external baselines (fanning out `--pin-from`/`--pin` or refreshing
+    /// direct external inputs) while freezing first-party manifest inputs.
+    External,
+}
+
 /// A target revision or upstream step branch that a step's input tracks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -354,42 +369,87 @@ fn is_cut(plan: &EffectivePlan, repo: &str, dir: &str, input_repo: &str) -> bool
         .any(|c| same_repo(&c.flake, repo) && c.dir == dir && same_repo(&c.input, input_repo))
 }
 
+struct ReadContext<'a> {
+    plan: &'a EffectivePlan,
+    snapshot: &'a Value,
+    compares: &'a CompareIndex,
+    pins: &'a PinMap,
+    lane: CascadeLane,
+}
+
 fn read_input(
-    plan: &EffectivePlan,
-    snapshot: &Value,
-    compares: &CompareIndex,
-    pins: &PinMap,
+    ctx: &ReadContext<'_>,
     repo: &str,
     dir: &str,
     direct: &lock::DirectInput<'_>,
 ) -> Option<ReadInput> {
+    let ReadContext {
+        plan,
+        snapshot,
+        compares,
+        pins,
+        lane,
+    } = *ctx;
     let fref = lock::reference(direct.node)?;
     let Some(edge_repo) = plan.edge_repository(&fref.ref_type, &fref.repository) else {
-        // External input not in the manifest: check whether it matches a reference pin.
-        let pin = pins.lookup(&fref.repository, fref.git_ref.as_deref())?;
+        // External input not in the manifest.
+        if lane == CascadeLane::FirstParty {
+            return None;
+        }
         let locked = lock::locked_rev(direct.node).map(str::to_owned);
         let pinned_rev = lock::pinned_rev(direct.node);
         let non_flake = lock::non_flake(direct.node);
-        let behind = pinned_rev.is_none() && locked.as_deref() != Some(pin.rev.as_str());
-        return Some(ReadInput {
-            key: direct.key.clone(),
-            name: direct.name.clone(),
-            lock_name: direct.name.clone(),
-            repository: fref.repository,
-            renamed_from: None,
-            dir: fref.dir,
-            git_ref: fref.git_ref,
-            pinned: pinned_rev.is_some(),
-            pin_target: Some(pin.rev.clone()),
-            non_flake,
-            locked,
-            tip: Some(pin.rev.clone()),
-            edge: true,
-            cut: false,
-            behind,
-            error: None,
-        });
+        if let Some(pin) = pins.lookup(&fref.repository, fref.git_ref.as_deref()) {
+            let behind = pinned_rev.is_none() && locked.as_deref() != Some(pin.rev.as_str());
+            return Some(ReadInput {
+                key: direct.key.clone(),
+                name: direct.name.clone(),
+                lock_name: direct.name.clone(),
+                repository: fref.repository,
+                renamed_from: None,
+                dir: fref.dir,
+                git_ref: fref.git_ref,
+                pinned: pinned_rev.is_some(),
+                pin_target: Some(pin.rev.clone()),
+                non_flake,
+                locked,
+                tip: Some(pin.rev.clone()),
+                edge: true,
+                cut: false,
+                behind,
+                error: None,
+            });
+        }
+        if lane == CascadeLane::External
+            && pins.is_empty()
+            && plan.allows_input_type(&fref.ref_type)
+            && pinned_rev.is_none()
+        {
+            return Some(ReadInput {
+                key: direct.key.clone(),
+                name: direct.name.clone(),
+                lock_name: direct.name.clone(),
+                repository: fref.repository,
+                renamed_from: None,
+                dir: fref.dir,
+                git_ref: fref.git_ref,
+                pinned: false,
+                pin_target: None,
+                non_flake,
+                locked,
+                tip: None,
+                edge: true,
+                cut: false,
+                behind: true,
+                error: None,
+            });
+        }
+        return None;
     };
+
+    if lane == CascadeLane::External {
+        return None;
+    }
 
     let is_self =
         plan.self_inputs_ignore() && same_repo(&edge_repo.repository, repo) && fref.dir == dir;
@@ -668,11 +728,22 @@ struct FlakeNode {
 /// Derives cascade steps, rounds, cut edges, unreachable nodes, cycles, and
 /// missing-snapshot errors from `plan` and `snapshot`.
 pub fn derive_steps(plan: &EffectivePlan, snapshot: &Value) -> Derivation {
-    derive_steps_with_pins(plan, snapshot, &PinMap::default())
+    derive_steps_with_options(plan, snapshot, &PinMap::default(), CascadeLane::All)
 }
 
 /// Derives cascade steps with optional reference-lock pins for external inputs.
 pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &PinMap) -> Derivation {
+    derive_steps_with_options(plan, snapshot, pins, CascadeLane::All)
+}
+
+/// Derives cascade steps with optional reference-lock pins and an explicit
+/// `CascadeLane` (`all`, `first-party`, or `external`).
+pub fn derive_steps_with_options(
+    plan: &EffectivePlan,
+    snapshot: &Value,
+    pins: &PinMap,
+    lane: CascadeLane,
+) -> Derivation {
     let compares = build_compare_index(snapshot);
     let manifest = plan.manifest();
     let mut repos: Vec<String> = manifest.keys().cloned().collect();
@@ -701,20 +772,33 @@ pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &Pin
             .cloned()
             .unwrap_or_default();
         let tip_str = entry.get("tip").and_then(Value::as_str).unwrap_or("");
+        let extra = plan.extra_locks(repo);
         match plan.flake_directories(repo) {
             FlakeDirsConfig::Discover => {
                 let skipped: BTreeSet<String> = plan.skipped_flakes(repo).into_iter().collect();
-                let mut dirs: Vec<String> = locks
+                let mut dirs: BTreeSet<String> = locks
                     .keys()
                     .filter(|d| !skipped.contains(*d))
                     .cloned()
                     .collect();
-                dirs.sort();
-                repo_dirs.insert(repo.clone(), dirs);
+                for dir in extra {
+                    if locks.contains_key(&dir) {
+                        dirs.insert(dir);
+                    } else {
+                        dir_errors.push(format!(
+                            "extra-locks names {repo}'s directory {dir}, which has no flake.lock at the snapshot's tip {tip_str}"
+                        ));
+                    }
+                }
+                repo_dirs.insert(repo.clone(), dirs.into_iter().collect());
             }
             FlakeDirsConfig::Explicit(listed) => {
                 let mut present = Vec::new();
+                let mut seen = BTreeSet::new();
                 for dir in listed {
+                    if !seen.insert(dir.clone()) {
+                        continue;
+                    }
                     if locks.contains_key(&dir) {
                         present.push(dir);
                     } else {
@@ -723,12 +807,31 @@ pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &Pin
                         ));
                     }
                 }
+                for dir in extra {
+                    if !seen.insert(dir.clone()) {
+                        continue;
+                    }
+                    if locks.contains_key(&dir) {
+                        present.push(dir);
+                    } else {
+                        dir_errors.push(format!(
+                            "extra-locks names {repo}'s directory {dir}, which has no flake.lock at the snapshot's tip {tip_str}"
+                        ));
+                    }
+                }
                 repo_dirs.insert(repo.clone(), present);
             }
         }
     }
 
-    let compares_ref = &compares;
+    let read_ctx = ReadContext {
+        plan,
+        snapshot,
+        compares: &compares,
+        pins,
+        lane,
+    };
+    let read_ctx_ref = &read_ctx;
     let flakes: Vec<FlakeNode> = repos
         .iter()
         .flat_map(|repo| {
@@ -738,7 +841,7 @@ pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &Pin
                 let lock_data = entry?.get("flakes")?.get(&dir)?;
                 let inputs: Vec<ReadInput> = lock::direct_inputs(lock_data)
                     .iter()
-                    .filter_map(|d| read_input(plan, snapshot, compares_ref, pins, repo, &dir, d))
+                    .filter_map(|d| read_input(read_ctx_ref, repo, &dir, d))
                     .collect();
                 let edge_keys: BTreeSet<String> = inputs
                     .iter()
@@ -982,6 +1085,8 @@ pub fn derive_steps_with_pins(plan: &EffectivePlan, snapshot: &Value, pins: &Pin
                                     let mut reasons = Vec::new();
                                     if i.pin_target.is_some() && i.behind {
                                         reasons.push("pin".to_owned());
+                                    } else if lane == CascadeLane::External && i.edge && i.behind {
+                                        reasons.push("external".to_owned());
                                     } else if i.edge && i.behind {
                                         reasons.push("behind".to_owned());
                                     }
@@ -1214,8 +1319,10 @@ fn show_input(input: &StepInput) -> String {
         out.push_str(&format!(" → the last merge of {}", all.join(", ")));
     } else if let Some(ref one) = input.after {
         out.push_str(&format!(" → the merge of {one}"));
-    } else {
+    } else if input.tip.is_some() {
         out.push_str(&format!(" → {}", short_rev(input.tip.as_deref())));
+    } else {
+        out.push_str(" → latest");
     }
     out.push_str(&format!(" ({})", input.reasons.join(", ")));
     out

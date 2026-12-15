@@ -395,7 +395,10 @@ pub fn take_snapshot_with(plan: &EffectivePlan, api: &dyn ForgeApi) -> Result<Va
     let mut repos_map = Map::new();
     for (repo, default_branch) in &repos {
         let tip = read_tip(api, repo, default_branch)?;
-        let dirs = discover_lock_dirs(api, repo, &tip)?;
+        let mut dirs: BTreeSet<String> = discover_lock_dirs(api, repo, &tip)?.into_iter().collect();
+        for extra_dir in plan.extra_locks(repo) {
+            dirs.insert(extra_dir);
+        }
         let mut flakes_map = Map::new();
         for dir in &dirs {
             let lock_json = read_lock(api, repo, &tip, dir)?;

@@ -333,14 +333,18 @@ pub fn load_manifest_locks(plan: &EffectivePlan) -> Result<Vec<FlakeLockEntry>, 
             ));
         }
         let skipped: BTreeSet<String> = plan.skipped_flakes(repo_name).into_iter().collect();
-        let dirs = match plan.flake_directories(repo_name) {
+        let mut dirs_set: BTreeSet<String> = match plan.flake_directories(repo_name) {
             FlakeDirsConfig::Discover => convergence::discover_lock_dirs(checkout)
                 .map_err(|err| format!("{repo_name}: {err}"))?
                 .into_iter()
                 .filter(|d| !skipped.contains(d))
                 .collect(),
-            FlakeDirsConfig::Explicit(listed) => listed,
+            FlakeDirsConfig::Explicit(listed) => listed.into_iter().collect(),
         };
+        for extra_dir in plan.extra_locks(repo_name) {
+            dirs_set.insert(extra_dir);
+        }
+        let dirs: Vec<String> = dirs_set.into_iter().collect();
         for dir in dirs {
             let lock_path = if dir == "." {
                 checkout.join("flake.lock")

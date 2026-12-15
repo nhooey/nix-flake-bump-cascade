@@ -27,6 +27,85 @@ pub struct RunIdentity {
     pub process_start: String,
 }
 
+/// Result of isolating failed steps and pruning only their transitive
+/// dependents in the DAG, leaving independent branches continuable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockerPartition {
+    /// Step IDs whose own execution failed.
+    pub failed: BTreeSet<String>,
+    /// Transitive dependents of `failed`, mapped to their direct failed/pruned
+    /// upstream dependencies.
+    pub pruned: BTreeMap<String, Vec<String>>,
+    /// Independent step IDs neither failed nor transitively dependent on any failure.
+    pub independent: BTreeSet<String>,
+}
+
+/// Partitions `steps` into `failed`, their transitive dependents (`pruned`),
+/// and `independent` DAG branches that can continue advancing.
+pub fn partition_dag_blockers(
+    steps: &[FoldStep],
+    failed_ids: &BTreeSet<String>,
+) -> BlockerPartition {
+    let failed: BTreeSet<String> = steps
+        .iter()
+        .filter(|s| failed_ids.contains(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+
+    let mut pruned_ids: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let stopped: BTreeSet<&str> = failed
+            .iter()
+            .chain(pruned_ids.iter())
+            .map(String::as_str)
+            .collect();
+        let added: Vec<String> = steps
+            .iter()
+            .filter(|s| {
+                !failed.contains(&s.id)
+                    && !pruned_ids.contains(&s.id)
+                    && s.needs.iter().any(|n| stopped.contains(n.as_str()))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if added.is_empty() {
+            break;
+        }
+        pruned_ids.extend(added);
+    }
+
+    let stopped: BTreeSet<&str> = failed
+        .iter()
+        .chain(pruned_ids.iter())
+        .map(String::as_str)
+        .collect();
+    let pruned: BTreeMap<String, Vec<String>> = steps
+        .iter()
+        .filter(|s| pruned_ids.contains(&s.id))
+        .map(|s| {
+            let blockers = s
+                .needs
+                .iter()
+                .filter(|n| stopped.contains(n.as_str()))
+                .cloned()
+                .collect();
+            (s.id.clone(), blockers)
+        })
+        .collect();
+
+    let independent: BTreeSet<String> = steps
+        .iter()
+        .filter(|s| !failed.contains(&s.id) && !pruned_ids.contains(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+
+    BlockerPartition {
+        failed,
+        pruned,
+        independent,
+    }
+}
+
 /// Derived state of one step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepState {
@@ -490,36 +569,28 @@ pub fn step_states(
 
     let by_id = fold_records(current_initial, last_events);
 
-    // Fixpoint for blocked steps
+    // Fixpoint for blocked steps: prune only transitive dependents of failed steps
+    // while leaving independent DAG branches free to advance.
     let failed_ids: BTreeSet<String> = by_id
         .iter()
         .filter(|(_, r)| r.mode == Mode::Failed)
         .map(|(id, _)| id.clone())
         .collect();
-    let waiting_steps: Vec<&FoldStep> = steps
+    let waiting_ids: BTreeSet<&str> = steps
         .iter()
         .filter(|s| by_id.get(&s.id).is_some_and(|r| r.is_waiting(live)))
+        .map(|s| s.id.as_str())
         .collect();
 
-    let mut blocked_ids: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let stopped: BTreeSet<&str> = failed_ids
-            .iter()
-            .chain(blocked_ids.iter())
-            .map(String::as_str)
-            .collect();
-        let added: Vec<String> = waiting_steps
-            .iter()
-            .filter(|s| {
-                !blocked_ids.contains(&s.id) && s.needs.iter().any(|n| stopped.contains(n.as_str()))
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        if added.is_empty() {
-            break;
-        }
-        blocked_ids.extend(added);
-    }
+    let waiting_or_failed: Vec<FoldStep> = steps
+        .iter()
+        .filter(|s| failed_ids.contains(&s.id) || waiting_ids.contains(s.id.as_str()))
+        .cloned()
+        .collect();
+    let blocked_ids: BTreeSet<String> = partition_dag_blockers(&waiting_or_failed, &failed_ids)
+        .pruned
+        .into_keys()
+        .collect();
 
     let state_of = |id: &str| -> &'static str {
         if blocked_ids.contains(id) {
@@ -611,4 +682,50 @@ pub fn step_states(
         .collect();
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_step(id: &str, needs: &[&str]) -> FoldStep {
+        FoldStep {
+            id: id.to_owned(),
+            needs: needs.iter().map(|s| (*s).to_owned()).collect(),
+            repository: id.split('~').next().unwrap_or(id).to_owned(),
+            branch: format!("bump-{id}"),
+            targets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn partition_dag_blockers_prunes_only_transitive_dependents() {
+        let steps = vec![
+            mk_step("octo/a-leaf~1", &[]),
+            mk_step("octo/a-mid~1", &["octo/a-leaf~1"]),
+            mk_step("octo/a-top~1", &["octo/a-mid~1"]),
+            mk_step("octo/b-leaf~1", &[]),
+            mk_step("octo/b-mid~1", &["octo/b-leaf~1"]),
+            mk_step("octo/b-top~1", &["octo/b-mid~1"]),
+        ];
+        let failed = BTreeSet::from(["octo/a-leaf~1".to_owned()]);
+        let part = partition_dag_blockers(&steps, &failed);
+
+        assert_eq!(part.failed, BTreeSet::from(["octo/a-leaf~1".to_owned()]));
+        assert_eq!(
+            part.pruned,
+            BTreeMap::from([
+                ("octo/a-mid~1".to_owned(), vec!["octo/a-leaf~1".to_owned()]),
+                ("octo/a-top~1".to_owned(), vec!["octo/a-mid~1".to_owned()]),
+            ])
+        );
+        assert_eq!(
+            part.independent,
+            BTreeSet::from([
+                "octo/b-leaf~1".to_owned(),
+                "octo/b-mid~1".to_owned(),
+                "octo/b-top~1".to_owned(),
+            ])
+        );
+    }
 }

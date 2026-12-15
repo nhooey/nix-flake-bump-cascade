@@ -59,6 +59,18 @@ skip-flakes:
   # "default" whole.
   repositories: {}
 
+# Explicit extra sub-flake directories or lock paths (such as "templates/rust"
+# or "templates/rust/flake.lock") included alongside root and discovered
+# `flake.lock` files. Repositories may also declare per-repo `extra-locks`
+# directly under `repositories.<owner/name>.extra-locks`.
+extra-locks:
+  # For each repository "repositories" doesn't name: a list of directories or
+  # `flake.lock` paths relative to the repository's top.
+  default: []
+  # Per repository, by "owner/name": a list of directories or `flake.lock`
+  # paths, replacing "default" whole.
+  repositories: {}
+
 # Which direct inputs of a lock are edges, as data. An input is one when the
 # repository it names, after "rewrite-inputs", is in the manifest, its type is
 # in "types", its owner is in "owners", the repository is in "include", and it
@@ -133,6 +145,15 @@ pull-request:
   # and {new}, its locked revisions before and after, and {compare}, the URL
   # comparing them.
   body: "- {input}: {old} → {new}, {compare}"
+
+# Convergence audit rules (`nix-flake-bump-cascade audit`).
+audit:
+  # Intentional lock-node pins exempted from intra-lock duplicate and reference
+  # pin drift checks, such as Crane/Rust `buildDepsOnly` cache-alignment
+  # `nixpkgs` or `crane` pins. Each entry matches by any combination of
+  # `repository`, `dir`, `node` (lock node key), and `input` (target
+  # `owner/name`), with an optional `reason`.
+  allow-inputs: []
 
 # The bounds of one run.
 limits:
