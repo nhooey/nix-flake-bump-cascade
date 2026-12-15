@@ -10,6 +10,7 @@ use cli_auth_traits::AuthError;
 use serde_json::{Value, json};
 
 use crate::auth::{self, AuthConfig, ProcessEffects};
+use crate::consumers::{self, ConsumerEvalConfig};
 use crate::convergence::{self, AuditReport, PinMap};
 use crate::forge;
 use crate::journal;
@@ -173,6 +174,65 @@ enum Command {
         /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
         #[arg(long = "pin")]
         pins: Vec<String>,
+
+        /// Also run `nix flake metadata --no-write-lock-file` across local manifest checkouts
+        /// and fail if Nix emits `follows a non-existent input`.
+        #[arg(long)]
+        check_follows: bool,
+    },
+
+    /// Smoke-evaluate direct reverse-dependent consumer flakes against a local library worktree
+    /// using bounded `nix-fast-build` and a stale-`follows` stderr gate.
+    VerifyConsumers {
+        /// Path to the YAML plan file whose manifest checkouts define the lock graph.
+        #[arg(long)]
+        plan: String,
+
+        /// Target library repository (`owner/name`) whose direct consumers will be evaluated.
+        #[arg(long)]
+        target: String,
+
+        /// Local path to the candidate library worktree passed to `--override-input`.
+        #[arg(long)]
+        worktree: String,
+
+        /// Target flake subdirectory within the library repository (defaults to `.`).
+        #[arg(long, default_value = ".")]
+        target_dir: String,
+
+        /// Explicit consumer repository filter (`owner/name`, bare repo name, or `owner/name:dir`),
+        /// repeatable or comma-separated. Defaults to all direct consumers in the plan manifest.
+        #[arg(long = "consumer", alias = "consumers", value_delimiter = ',')]
+        consumers: Vec<String>,
+
+        /// Override the flake input name passed to `--override-input` instead of deriving
+        /// each consumer's direct input name from its `flake.lock`.
+        #[arg(long)]
+        input_name: Option<String>,
+
+        /// Flake attribute evaluated in each consumer (defaults to `checks`).
+        #[arg(long, default_value = "checks")]
+        flake_attr: String,
+
+        /// Maximum `nix-eval-jobs` evaluation workers (defaults to 4).
+        #[arg(long, default_value_t = consumers::DEFAULT_EVAL_WORKERS)]
+        eval_workers: usize,
+
+        /// Maximum memory in MiB per `nix-eval-jobs` worker (defaults to 2048).
+        #[arg(long, default_value_t = consumers::DEFAULT_EVAL_MAX_MEMORY_MB)]
+        eval_max_memory_size: usize,
+
+        /// Set `NIX_ABORT_ON_WARN=1` in addition to inspecting stderr for stale `follows`.
+        #[arg(long)]
+        abort_on_warn: bool,
+
+        /// Perform full builds instead of eval-only `--dry-run`.
+        #[arg(long)]
+        build: bool,
+
+        /// Print the consumer evaluation report as JSON.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Audit `flake.lock` files for intra-lock duplicates (`follows` gaps) and
@@ -816,6 +876,7 @@ fn run_with_notice_sink<W: Write>(
             json: as_json,
             pin_from,
             pins: pin_specs,
+            check_follows,
         } => {
             let (effective, auth_config) = match plan_files::load_plan_with_auth(
                 cwd,
@@ -894,6 +955,32 @@ fn run_with_notice_sink<W: Write>(
                     stderr: steps::show_cycles(&derivation.cycles),
                 };
             }
+            if check_follows
+                && let Err(follows_errs) =
+                    consumers::check_manifest_follows_metadata(&effective, "nix", &online_env)
+            {
+                if as_json {
+                    let out = format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&json!({
+                            "green": false,
+                            "steps": derivation.steps,
+                            "stale_follows_errors": follows_errs,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                    return CliOutput {
+                        exit_code: 1,
+                        stdout: out,
+                        stderr: String::new(),
+                    };
+                }
+                return CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{}\n", follows_errs.join("\n")),
+                };
+            }
             if derivation.steps.is_empty() {
                 let out = if as_json {
                     "{\"green\":true,\"steps\":[]}\n".to_owned()
@@ -923,6 +1010,138 @@ fn run_with_notice_sink<W: Write>(
                     stdout: out,
                     stderr: String::new(),
                 }
+            }
+        }
+        Command::VerifyConsumers {
+            plan: plan_file,
+            target,
+            worktree,
+            target_dir,
+            consumers: filter_consumers,
+            input_name,
+            flake_attr,
+            eval_workers,
+            eval_max_memory_size,
+            abort_on_warn,
+            build,
+            json: as_json,
+        } => {
+            if eval_workers == 0 {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "verify-consumers: --eval-workers must be at least 1\n".to_owned(),
+                };
+            }
+            if eval_max_memory_size == 0 {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: "verify-consumers: --eval-max-memory-size must be at least 1\n"
+                        .to_owned(),
+                };
+            }
+            let Some(abs_worktree) = plan::absolute_path(cwd, home, &worktree) else {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!("verify-consumers: \"{worktree}\" isn't a path\n"),
+                };
+            };
+            let worktree_path = PathBuf::from(&abs_worktree);
+            if !worktree_path.is_dir() {
+                return CliOutput {
+                    exit_code: 2,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "verify-consumers: worktree does not exist or is not a directory: {abs_worktree}\n"
+                    ),
+                };
+            }
+            let (effective, _) = match plan_files::load_plan_with_auth(
+                cwd,
+                home,
+                env,
+                None,
+                &global.set,
+                &plan_file,
+            ) {
+                Ok(pair) => pair,
+                Err(errs) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("{}\n", errs.join("\n")),
+                    };
+                }
+            };
+            let entries = match consumers::load_manifest_locks(&effective) {
+                Ok(e) => e,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: format!("verify-consumers: {err}\n"),
+                    };
+                }
+            };
+            let selected = match consumers::select_direct_consumers(
+                &target,
+                &target_dir,
+                &entries,
+                &filter_consumers,
+                input_name.as_deref(),
+            ) {
+                Ok(list) => list,
+                Err(err) => {
+                    return CliOutput {
+                        exit_code: 2,
+                        stdout: String::new(),
+                        stderr: format!("verify-consumers: {err}\n"),
+                    };
+                }
+            };
+            if selected.is_empty() {
+                return CliOutput {
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "verify-consumers: no direct consumers of {target} found in plan manifest\n"
+                    ),
+                };
+            }
+            let nix_fast_build_bin = env
+                .get("NIX_FLAKE_BUMP_CASCADE_NIX_FAST_BUILD_BIN")
+                .cloned()
+                .unwrap_or_else(|| "nix-fast-build".to_owned());
+            let eval_cfg = ConsumerEvalConfig {
+                eval_workers,
+                eval_max_memory_size,
+                flake_attr,
+                dry_run: !build,
+                abort_on_warn,
+                nix_fast_build_bin,
+            };
+            let report = consumers::run_consumer_smoke(
+                &selected,
+                &target,
+                &target_dir,
+                &worktree_path,
+                &eval_cfg,
+                env,
+            );
+            let out = if as_json {
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+                )
+            } else {
+                report.format_human()
+            };
+            CliOutput {
+                exit_code: if report.green { 0 } else { 1 },
+                stdout: out,
+                stderr: String::new(),
             }
         }
         Command::Audit {

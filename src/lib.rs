@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod cli;
+pub mod consumers;
 pub mod convergence;
 pub mod flake_ref;
 pub mod forge;
