@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{self, AuthConfig, ProcessEffects};
 use crate::consumers::{self, ConsumerEvalConfig};
-use crate::convergence::{self, AuditReport, PinMap};
+use crate::convergence::{self, AuditAllowlist, AuditReport, PinMap};
 use crate::forge;
 use crate::journal;
 use crate::orchestrator;
@@ -85,6 +85,10 @@ enum Command {
         /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
         #[arg(long = "pin")]
         pins: Vec<String>,
+
+        /// Cascade lane (`all`, `first-party`, or `external`).
+        #[arg(long, value_enum, default_value_t = steps::CascadeLane::All)]
+        lane: steps::CascadeLane,
     },
 
     /// Advance ready cascade steps and optionally invoke the wave merge command.
@@ -112,6 +116,10 @@ enum Command {
         /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
         #[arg(long = "pin")]
         pins: Vec<String>,
+
+        /// Cascade lane (`all`, `first-party`, or `external`).
+        #[arg(long, value_enum, default_value_t = steps::CascadeLane::All)]
+        lane: steps::CascadeLane,
     },
 
     /// Show each step's state from the run journal.
@@ -179,6 +187,10 @@ enum Command {
         /// and fail if Nix emits `follows a non-existent input`.
         #[arg(long)]
         check_follows: bool,
+
+        /// Cascade lane (`all`, `first-party`, or `external`).
+        #[arg(long, value_enum, default_value_t = steps::CascadeLane::All)]
+        lane: steps::CascadeLane,
     },
 
     /// Smoke-evaluate direct reverse-dependent consumer flakes against a local library worktree
@@ -253,6 +265,11 @@ enum Command {
         /// Explicit external-input pin (`owner/repo[#ref]=rev`), repeatable.
         #[arg(long = "pin")]
         pins: Vec<String>,
+
+        /// Allowlist an intentional input pin (e.g. Crane `buildDepsOnly` cache-alignment
+        /// `nixpkgs`/`crane` pins), repeatable. Accepts `[owner/repo[@dir]:](crane|<owner/repo>|node=<key>[,input=<owner/repo>])`.
+        #[arg(long = "allow-input")]
+        allow_inputs: Vec<String>,
 
         /// Print the audit report as JSON.
         #[arg(long)]
@@ -501,6 +518,7 @@ fn run_with_notice_sink<W: Write>(
             show_defaults,
             pin_from,
             pins: pin_specs,
+            lane,
         } => {
             if show_defaults {
                 return CliOutput {
@@ -594,7 +612,7 @@ fn run_with_notice_sink<W: Write>(
                     };
                 }
             };
-            let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
+            let derivation = steps::derive_steps_with_options(&effective, &snap, &pin_map, lane);
             if !derivation.errors.is_empty() {
                 return CliOutput {
                     exit_code: 1,
@@ -639,6 +657,7 @@ fn run_with_notice_sink<W: Write>(
             dry_run,
             pin_from,
             pins: pin_specs,
+            lane,
         } => {
             let (effective, auth_config) = match plan_files::load_plan_with_auth(
                 cwd,
@@ -694,11 +713,12 @@ fn run_with_notice_sink<W: Write>(
                     };
                 }
             };
-            let outcome = orchestrator::run_cascade_with_env(
+            let outcome = orchestrator::run_cascade_with_lane(
                 &effective,
                 &plan_file,
                 &snap,
                 &pin_map,
+                lane,
                 &state_root,
                 merge,
                 dry_run,
@@ -877,6 +897,7 @@ fn run_with_notice_sink<W: Write>(
             pin_from,
             pins: pin_specs,
             check_follows,
+            lane,
         } => {
             let (effective, auth_config) = match plan_files::load_plan_with_auth(
                 cwd,
@@ -940,7 +961,7 @@ fn run_with_notice_sink<W: Write>(
                     stderr: format!("{}\n", probs.join("\n")),
                 };
             }
-            let derivation = steps::derive_steps_with_pins(&effective, &snap, &pin_map);
+            let derivation = steps::derive_steps_with_options(&effective, &snap, &pin_map, lane);
             if !derivation.errors.is_empty() {
                 return CliOutput {
                     exit_code: 1,
@@ -1149,6 +1170,7 @@ fn run_with_notice_sink<W: Write>(
             locks,
             pin_from,
             pins: pin_specs,
+            allow_inputs,
             json: as_json,
         } => {
             if plan_file.is_none() && locks.is_empty() {
@@ -1170,6 +1192,19 @@ fn run_with_notice_sink<W: Write>(
                     };
                 }
             };
+            let mut allowlist = AuditAllowlist::default();
+            for spec in &allow_inputs {
+                match AuditAllowlist::parse_spec(spec) {
+                    Ok(entry) => allowlist.push(entry),
+                    Err(err) => {
+                        return CliOutput {
+                            exit_code: 2,
+                            stdout: String::new(),
+                            stderr: format!("audit: {err}\n"),
+                        };
+                    }
+                }
+            }
             let mut report = AuditReport::default();
             if let Some(ref pf) = plan_file {
                 let (effective, _) =
@@ -1183,6 +1218,7 @@ fn run_with_notice_sink<W: Write>(
                             };
                         }
                     };
+                allowlist.extend(effective.audit_allow_inputs());
                 let manifest = effective.manifest();
                 let mut repos: Vec<(&String, &plan::RepoEntry)> = manifest.iter().collect();
                 repos.sort_by_key(|a| a.0.to_ascii_lowercase());
@@ -1200,24 +1236,28 @@ fn run_with_notice_sink<W: Write>(
                     }
                     let skipped: std::collections::BTreeSet<String> =
                         effective.skipped_flakes(repo_name).into_iter().collect();
-                    let dirs = match effective.flake_directories(repo_name) {
-                        plan::FlakeDirsConfig::Discover => {
-                            match convergence::discover_lock_dirs(checkout) {
-                                Ok(found) => {
-                                    found.into_iter().filter(|d| !skipped.contains(d)).collect()
-                                }
-                                Err(err) => {
-                                    return CliOutput {
-                                        exit_code: 1,
-                                        stdout: String::new(),
-                                        stderr: format!("audit: {repo_name}: {err}\n"),
-                                    };
+                    let mut dirs_set: std::collections::BTreeSet<String> =
+                        match effective.flake_directories(repo_name) {
+                            plan::FlakeDirsConfig::Discover => {
+                                match convergence::discover_lock_dirs(checkout) {
+                                    Ok(found) => {
+                                        found.into_iter().filter(|d| !skipped.contains(d)).collect()
+                                    }
+                                    Err(err) => {
+                                        return CliOutput {
+                                            exit_code: 1,
+                                            stdout: String::new(),
+                                            stderr: format!("audit: {repo_name}: {err}\n"),
+                                        };
+                                    }
                                 }
                             }
-                        }
-                        plan::FlakeDirsConfig::Explicit(listed) => listed,
-                    };
-                    for dir in dirs {
+                            plan::FlakeDirsConfig::Explicit(listed) => listed.into_iter().collect(),
+                        };
+                    for extra_dir in effective.extra_locks(repo_name) {
+                        dirs_set.insert(extra_dir);
+                    }
+                    for dir in dirs_set {
                         let lock_path = if dir == "." {
                             checkout.join("flake.lock")
                         } else {
@@ -1233,11 +1273,12 @@ fn run_with_notice_sink<W: Write>(
                                 };
                             }
                         };
-                        if let Err(err) = convergence::audit_lock(
+                        if let Err(err) = convergence::audit_lock_with_allowlist(
                             repo_name,
                             &dir,
                             &lock_val,
                             &pin_map,
+                            &allowlist,
                             &mut report,
                         ) {
                             return CliOutput {
@@ -1268,9 +1309,14 @@ fn run_with_notice_sink<W: Write>(
                         };
                     }
                 };
-                if let Err(err) =
-                    convergence::audit_lock(lock_arg, ".", &lock_val, &pin_map, &mut report)
-                {
+                if let Err(err) = convergence::audit_lock_with_allowlist(
+                    lock_arg,
+                    ".",
+                    &lock_val,
+                    &pin_map,
+                    &allowlist,
+                    &mut report,
+                ) {
                     return CliOutput {
                         exit_code: 1,
                         stdout: String::new(),

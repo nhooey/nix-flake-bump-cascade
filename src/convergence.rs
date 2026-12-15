@@ -213,12 +213,234 @@ fn short_rev(rev: &str) -> String {
     rev.chars().take(12).collect()
 }
 
+/// An allowlist rule exempting intentional input pins (such as Crane/Rust
+/// `buildDepsOnly` cache-alignment `nixpkgs`/`crane` pins) from `audit`
+/// intra-lock duplicate and reference pin drift findings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditAllowEntry {
+    /// Optional consumer repository (`owner/name`, case-insensitive).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// Optional flake directory relative to the repository root (`"."` for root).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Optional lock node key (e.g. `"crane"`, `"nixpkgs_2"`, `"nixpkgs-crane"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Optional target input repository (`owner/name`, case-insensitive,
+    /// e.g. `"ipetkov/crane"` or `"NixOS/nixpkgs"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Optional human-readable rationale (e.g. `"Crane buildDepsOnly cache alignment"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AuditAllowEntry {
+    /// Returns whether this rule matches a lock node in `(repository, dir)`
+    /// with lock key `node_key` pointing at `target_repo`.
+    pub fn matches(&self, repository: &str, dir: &str, node_key: &str, target_repo: &str) -> bool {
+        if self.node.is_none() && self.input.is_none() {
+            return false;
+        }
+        if let Some(ref repo) = self.repository
+            && !repo.eq_ignore_ascii_case(repository)
+        {
+            return false;
+        }
+        if let Some(ref rule_dir) = self.dir
+            && flake_ref::normalize_dir(Some(rule_dir)) != flake_ref::normalize_dir(Some(dir))
+        {
+            return false;
+        }
+        if let Some(ref rule_node) = self.node
+            && rule_node != node_key
+        {
+            return false;
+        }
+        if let Some(ref rule_input) = self.input
+            && !rule_input.eq_ignore_ascii_case(target_repo)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Collection of declarative `audit` allowlist entries from plan config and/or CLI flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditAllowlist {
+    entries: Vec<AuditAllowEntry>,
+}
+
+impl AuditAllowlist {
+    /// Constructs an allowlist from a list of entries.
+    pub fn new(entries: Vec<AuditAllowEntry>) -> Self {
+        Self { entries }
+    }
+
+    /// Appends an entry to the allowlist.
+    pub fn push(&mut self, entry: AuditAllowEntry) {
+        self.entries.push(entry);
+    }
+
+    /// Appends all entries from `other`.
+    pub fn extend(&mut self, other: impl IntoIterator<Item = AuditAllowEntry>) {
+        self.entries.extend(other);
+    }
+
+    /// Whether no allowlist rules are configured.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the first allowlist rule matching `(repository, dir, node_key, target_repo)`.
+    pub fn matching_rule(
+        &self,
+        repository: &str,
+        dir: &str,
+        node_key: &str,
+        target_repo: &str,
+    ) -> Option<&AuditAllowEntry> {
+        self.entries
+            .iter()
+            .find(|rule| rule.matches(repository, dir, node_key, target_repo))
+    }
+
+    /// Parses a CLI `--allow-input` specification:
+    /// - `[owner/repo[@dir]:]<target-owner/repo>` (e.g. `ipetkov/crane`, `octo/app:NixOS/nixpkgs`)
+    /// - `[owner/repo[@dir]:]node=<key>[,input=<owner/repo>]` (e.g. `octo/app:node=nixpkgs_2`)
+    /// - `[owner/repo[@dir]:]crane` (shorthand for `input=ipetkov/crane`)
+    pub fn parse_spec(spec: &str) -> Result<AuditAllowEntry, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return Err("allow-input cannot be empty".to_owned());
+        }
+        let (scope, selector) = match trimmed.split_once(':') {
+            Some((lhs, rhs)) => (Some(lhs.trim()), rhs.trim()),
+            None => (None, trimmed),
+        };
+        if selector.is_empty() {
+            return Err(format!(
+                "allow-input \"{spec}\" is missing an input or node selector"
+            ));
+        }
+
+        let (repository, dir) = match scope {
+            None => (None, None),
+            Some("") => {
+                return Err(format!(
+                    "allow-input \"{spec}\" has an empty repository scope before ':'"
+                ));
+            }
+            Some(s) => match s.split_once('@') {
+                Some((repo_part, dir_part)) => {
+                    let repo = repo_part.trim();
+                    if !plan::is_repository_name(repo) {
+                        return Err(format!(
+                            "allow-input \"{spec}\": \"{repo}\" isn't an owner/name"
+                        ));
+                    }
+                    let Some(norm_dir) = plan::normalize_lock_dir(dir_part.trim()) else {
+                        return Err(format!(
+                            "allow-input \"{spec}\": \"{dir_part}\" isn't a relative flake directory"
+                        ));
+                    };
+                    (Some(repo.to_owned()), Some(norm_dir))
+                }
+                None => {
+                    if !plan::is_repository_name(s) {
+                        return Err(format!(
+                            "allow-input \"{spec}\": \"{s}\" isn't an owner/name"
+                        ));
+                    }
+                    (Some(s.to_owned()), None)
+                }
+            },
+        };
+
+        let mut node: Option<String> = None;
+        let mut input: Option<String> = None;
+        let mut reason: Option<String> = None;
+
+        if selector.eq_ignore_ascii_case("crane") {
+            input = Some("ipetkov/crane".to_owned());
+        } else if selector.contains('=') {
+            for part in selector.split(',') {
+                let part = part.trim();
+                let Some((k, v)) = part.split_once('=') else {
+                    return Err(format!(
+                        "allow-input \"{spec}\": invalid selector clause \"{part}\""
+                    ));
+                };
+                let v = v.trim();
+                if v.is_empty() {
+                    return Err(format!("allow-input \"{spec}\": empty value for \"{k}\""));
+                }
+                match k.trim() {
+                    "node" => node = Some(v.to_owned()),
+                    "input" => {
+                        if !plan::is_repository_name(v) {
+                            return Err(format!(
+                                "allow-input \"{spec}\": \"{v}\" isn't an owner/name"
+                            ));
+                        }
+                        input = Some(v.to_owned());
+                    }
+                    "reason" => reason = Some(v.to_owned()),
+                    other => {
+                        return Err(format!(
+                            "allow-input \"{spec}\": unknown selector key \"{other}\" (expected node, input, or reason)"
+                        ));
+                    }
+                }
+            }
+        } else if plan::is_repository_name(selector) {
+            input = Some(selector.to_owned());
+        } else {
+            return Err(format!(
+                "allow-input \"{spec}\": selector must be \"crane\", an owner/name, or key=value pairs (node=..., input=...)"
+            ));
+        }
+
+        if node.is_none() && input.is_none() {
+            return Err(format!(
+                "allow-input \"{spec}\" must specify at least node=... or input=..."
+            ));
+        }
+
+        Ok(AuditAllowEntry {
+            repository,
+            dir,
+            node,
+            input,
+            reason,
+        })
+    }
+}
+
+/// A lock node exempted from duplicate and drift findings by an `AuditAllowEntry`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowlistedFinding {
+    pub repository: String,
+    pub dir: String,
+    pub node_key: String,
+    pub target_repo: String,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub git_ref: Option<String>,
+    pub locked: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Combined convergence audit report over one or more `flake.lock` files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
     pub flakes_checked: usize,
     pub duplicates: Vec<DuplicateNodeFinding>,
     pub drift: Vec<DriftFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowlisted: Vec<AllowlistedFinding>,
 }
 
 impl AuditReport {
@@ -230,7 +452,14 @@ impl AuditReport {
     /// Formats the report for human terminal reading.
     pub fn format_human(&self) -> String {
         if self.is_clean() {
-            return format!("all green ({} flakes checked)\n", self.flakes_checked);
+            if self.allowlisted.is_empty() {
+                return format!("all green ({} flakes checked)\n", self.flakes_checked);
+            }
+            return format!(
+                "all green ({} flakes checked, {} allowlisted)\n",
+                self.flakes_checked,
+                self.allowlisted.len()
+            );
         }
         let mut out = String::new();
         if !self.duplicates.is_empty() {
@@ -291,6 +520,26 @@ pub fn audit_lock(
     pins: &PinMap,
     report: &mut AuditReport,
 ) -> Result<(), String> {
+    audit_lock_with_allowlist(
+        repository,
+        dir,
+        lock_data,
+        pins,
+        &AuditAllowlist::default(),
+        report,
+    )
+}
+
+/// Audits a single `flake.lock` for intra-lock duplicates and drift against `pins`,
+/// exempting nodes matched by `allowlist` (e.g. Crane `buildDepsOnly` cache-alignment pins).
+pub fn audit_lock_with_allowlist(
+    repository: &str,
+    dir: &str,
+    lock_data: &Value,
+    pins: &PinMap,
+    allowlist: &AuditAllowlist,
+    report: &mut AuditReport,
+) -> Result<(), String> {
     let probs = lock::problems(lock_data);
     if !probs.is_empty() {
         return Err(format!("{repository} [{dir}]: lock {}", probs.join("; ")));
@@ -307,6 +556,19 @@ pub fn audit_lock(
             continue;
         };
         let locked = lock::locked_rev(node_val).map(str::to_owned);
+
+        if let Some(rule) = allowlist.matching_rule(repository, dir, &node_key, &fref.repository) {
+            report.allowlisted.push(AllowlistedFinding {
+                repository: repository.to_owned(),
+                dir: dir.to_owned(),
+                node_key,
+                target_repo: fref.repository,
+                git_ref: fref.git_ref,
+                locked,
+                reason: rule.reason.clone(),
+            });
+            continue;
+        }
 
         let group_key = (fref.repository.to_ascii_lowercase(), fref.git_ref.clone());
         by_target
@@ -613,11 +875,129 @@ mod tests {
                 locked: Some("αβγδεζηθικλμνξ".to_owned()),
                 expected: "日本語期待リビジョン文字列".to_owned(),
             }],
+            allowlisted: Vec::new(),
         };
 
         let formatted = report.format_human();
         assert!(formatted.contains("a\u{1F600}bcdefghijk"));
         assert!(formatted.contains("αβγδεζηθικλμ"));
         assert!(formatted.contains("日本語期待リビジョン文字"));
+    }
+
+    #[test]
+    fn allowlist_parse_spec_supports_crane_shorthand_repo_dir_node_and_input() {
+        let crane = AuditAllowlist::parse_spec("crane");
+        assert_eq!(
+            crane,
+            Ok(AuditAllowEntry {
+                repository: None,
+                dir: None,
+                node: None,
+                input: Some("ipetkov/crane".to_owned()),
+                reason: None,
+            })
+        );
+
+        let scoped_node =
+            AuditAllowlist::parse_spec("octo/rust-app@dev:node=nixpkgs_2,input=NixOS/nixpkgs");
+        assert_eq!(
+            scoped_node,
+            Ok(AuditAllowEntry {
+                repository: Some("octo/rust-app".to_owned()),
+                dir: Some("dev".to_owned()),
+                node: Some("nixpkgs_2".to_owned()),
+                input: Some("NixOS/nixpkgs".to_owned()),
+                reason: None,
+            })
+        );
+
+        let repo_input = AuditAllowlist::parse_spec("octo/rust-app:ipetkov/crane");
+        assert_eq!(
+            repo_input,
+            Ok(AuditAllowEntry {
+                repository: Some("octo/rust-app".to_owned()),
+                dir: None,
+                node: None,
+                input: Some("ipetkov/crane".to_owned()),
+                reason: None,
+            })
+        );
+
+        assert!(AuditAllowlist::parse_spec("").is_err());
+        assert!(AuditAllowlist::parse_spec("octo/rust-app:").is_err());
+        assert!(AuditAllowlist::parse_spec("badrepo:crane").is_err());
+        assert!(AuditAllowlist::parse_spec("reason=only-reason").is_err());
+    }
+
+    #[test]
+    fn audit_lock_with_allowlist_exempts_crane_and_nixpkgs_pins_without_false_positives() {
+        let Ok(mut pins) = PinMap::from_lock(&sample_reference_lock()) else {
+            return;
+        };
+        pins.insert(ReferencePin {
+            repository: "ipetkov/crane".to_owned(),
+            git_ref: None,
+            rev: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+        });
+
+        let crane_lock = json!({
+            "root": "root",
+            "nodes": {
+                "root": {
+                    "inputs": {
+                        "nixpkgs": "nixpkgs",
+                        "crane": "crane"
+                    }
+                },
+                "nixpkgs": {
+                    "original": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixpkgs-unstable" },
+                    "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+                },
+                "crane": {
+                    "inputs": { "nixpkgs": "nixpkgs_crane" },
+                    "original": { "type": "github", "owner": "ipetkov", "repo": "crane" },
+                    "locked": { "type": "github", "owner": "ipetkov", "repo": "crane", "rev": "dddddddddddddddddddddddddddddddddddddddd" }
+                },
+                "nixpkgs_crane": {
+                    "original": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "ref": "nixpkgs-unstable" },
+                    "locked": { "type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }
+                }
+            }
+        });
+
+        let allowlist = AuditAllowlist::new(vec![
+            AuditAllowEntry {
+                repository: Some("octo/rust-app".to_owned()),
+                dir: None,
+                node: None,
+                input: Some("ipetkov/crane".to_owned()),
+                reason: Some("Crane buildDepsOnly cache alignment".to_owned()),
+            },
+            AuditAllowEntry {
+                repository: Some("octo/rust-app".to_owned()),
+                dir: Some(".".to_owned()),
+                node: Some("nixpkgs_crane".to_owned()),
+                input: Some("NixOS/nixpkgs".to_owned()),
+                reason: Some("Crane buildDepsOnly cache alignment".to_owned()),
+            },
+        ]);
+
+        let mut report = AuditReport::default();
+        let res = audit_lock_with_allowlist(
+            "octo/rust-app",
+            ".",
+            &crane_lock,
+            &pins,
+            &allowlist,
+            &mut report,
+        );
+        assert!(res.is_ok());
+        assert!(report.is_clean(), "expected clean report, got: {report:?}");
+        assert_eq!(report.allowlisted.len(), 2);
+        assert!(
+            report
+                .format_human()
+                .contains("all green (1 flakes checked, 2 allowlisted)")
+        );
     }
 }
