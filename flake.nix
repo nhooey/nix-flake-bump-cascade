@@ -11,28 +11,6 @@
 
     systems.url = "github:nix-systems/default";
 
-    # `agent-skills-nix` is the builder library, not a skill — it provides the
-    # `flakeModules.devshellSkills` flake-parts module that wires the dev-shell
-    # skill set in below. The skill sources live only in `skills-devshell/`'s
-    # lock, invoked at runtime by the dev shell so this root flake carries zero
-    # skill source inputs.
-    agent-skills-nix = {
-      url = "github:nhooey/agent-skills-nix";
-      inputs = {
-        nixpkgs.follows = "nixpkgs";
-        systems.follows = "systems";
-        flake-parts.follows = "flake-parts";
-        treefmt-nix.follows = "treefmt-nix";
-        document-skills.inputs = {
-          nixpkgs.follows = "nixpkgs";
-          systems.follows = "systems";
-          flake-parts.follows = "flake-parts";
-          treefmt-nix.follows = "treefmt-nix";
-          agent-skills-nix.follows = "agent-skills-nix";
-        };
-      };
-    };
-
     cli-plugins = {
       url = "github:nhooey/cli-plugins";
       inputs = {
@@ -60,15 +38,8 @@
       systems = import systems;
 
       imports = [
-        inputs.agent-skills-nix.flakeModules.devshellSkills
         inputs.treefmt-nix.flakeModule
       ];
-
-      # numtide/devshell installs its launcher as $DEVSHELL_DIR/bin/<name>,
-      # so the name must not shadow `nix-flake-bump-cascade`.
-      agent-skills-nix.devshellSkills = {
-        name = "nix-flake-bump-cascade-dev";
-      };
 
       perSystem =
         {
@@ -143,7 +114,8 @@
             ];
           };
 
-          devshells.default = {
+          devShells.default = pkgs.mkShell {
+            name = "nix-flake-bump-cascade-dev";
             packages = [
               pkgs.cargo
               pkgs.cargo-nextest
