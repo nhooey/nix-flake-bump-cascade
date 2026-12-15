@@ -137,6 +137,7 @@ pub struct EffectiveConfigInput {
 pub struct RepoEntry {
     pub checkout: String,
     pub default_branch: String,
+    pub worktree_dir: Option<String>,
 }
 
 /// A `rewrite-inputs` entry for a renamed repository.
@@ -1072,6 +1073,7 @@ fn root_schema() -> Schema {
                     ("checkout", Schema::req(SchemaKind::Path)),
                     ("default-branch", Schema::req(SchemaKind::Branch)),
                     ("extra-locks", lock_paths.clone().optional()),
+                    ("worktree-dir", Schema::opt(SchemaKind::Path).optional()),
                 ]))),
             }),
         ),
@@ -1191,6 +1193,13 @@ fn root_schema() -> Schema {
                 "updates",
                 Schema::req(SchemaKind::PositiveInt),
             )])),
+        ),
+        (
+            "worktrees",
+            Schema::req(SchemaKind::Record(vec![
+                ("repos-root", Schema::opt(SchemaKind::Path)),
+                ("workspaces-root", Schema::opt(SchemaKind::Path)),
+            ])),
         ),
         (
             "merge",
@@ -1961,6 +1970,26 @@ fn check_references(config: &YamlValue) -> Vec<ValidationError> {
         }
     }
 
+    if let Some(wt_map) = config.get_path(&["worktrees"]).and_then(YamlValue::as_map) {
+        let has_repos_root = wt_map.get("repos-root").is_some_and(|v| !v.is_null());
+        let has_workspaces_root = wt_map.get("workspaces-root").is_some_and(|v| !v.is_null());
+        if has_repos_root != has_workspaces_root {
+            let missing_key = if has_repos_root {
+                "workspaces-root"
+            } else {
+                "repos-root"
+            };
+            errors.push(ValidationError {
+                path: vec![
+                    PathSegment::Key("worktrees".to_owned()),
+                    PathSegment::Key(missing_key.to_owned()),
+                ],
+                message: "must be set when the other worktrees root is set".to_owned(),
+                blame_plan: false,
+            });
+        }
+    }
+
     errors
 }
 
@@ -1976,6 +2005,11 @@ fn resolve_checkouts(repositories: YamlValue, dir: &str, home: &str) -> YamlValu
                                 && let Some(abs) = absolute_path(dir, home, raw)
                             {
                                 fields.insert("checkout".to_owned(), YamlValue::Str(abs));
+                            }
+                            if let Some(YamlValue::Str(raw)) = fields.get("worktree-dir")
+                                && let Some(abs) = absolute_path(dir, home, raw)
+                            {
+                                fields.insert("worktree-dir".to_owned(), YamlValue::Str(abs));
                             }
                             YamlValue::Map(fields)
                         }
@@ -2166,12 +2200,22 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
     layers.extend(input.extra_layers);
 
     let (mut config, origins) = merge_layers(&layers);
-    if let YamlValue::Map(ref mut root) = config
-        && let Some(YamlValue::Map(merge_map)) = root.get_mut("merge")
-        && let Some(YamlValue::Str(cwd)) = merge_map.get("cwd")
-        && let Some(abs) = absolute_path(&plan_dir, &input.home, cwd)
-    {
-        merge_map.insert("cwd".to_owned(), YamlValue::Str(abs));
+    if let YamlValue::Map(ref mut root) = config {
+        if let Some(YamlValue::Map(merge_map)) = root.get_mut("merge")
+            && let Some(YamlValue::Str(cwd)) = merge_map.get("cwd")
+            && let Some(abs) = absolute_path(&plan_dir, &input.home, cwd)
+        {
+            merge_map.insert("cwd".to_owned(), YamlValue::Str(abs));
+        }
+        if let Some(YamlValue::Map(wt_map)) = root.get_mut("worktrees") {
+            for key in ["repos-root", "workspaces-root"] {
+                if let Some(YamlValue::Str(raw)) = wt_map.get(key)
+                    && let Some(abs) = absolute_path(&plan_dir, &input.home, raw)
+                {
+                    wt_map.insert(key.to_owned(), YamlValue::Str(abs));
+                }
+            }
+        }
     }
 
     let schema_errors = validate_schema(&config);
@@ -2231,11 +2275,16 @@ impl EffectivePlan {
                         let checkout = entry.get_path(&["checkout"])?.as_str()?.to_owned();
                         let default_branch =
                             entry.get_path(&["default-branch"])?.as_str()?.to_owned();
+                        let worktree_dir = entry
+                            .get_path(&["worktree-dir"])
+                            .and_then(YamlValue::as_str)
+                            .map(str::to_owned);
                         Some((
                             repo.clone(),
                             RepoEntry {
                                 checkout,
                                 default_branch,
+                                worktree_dir,
                             },
                         ))
                     })
@@ -2553,6 +2602,20 @@ impl EffectivePlan {
                     .map(str::to_owned)
                     .collect()
             })
+    }
+
+    /// Returns the paired `(repos-root, workspaces-root)` directories from
+    /// `worktrees:` when both are configured.
+    pub fn worktrees_roots(&self) -> Option<(String, String)> {
+        let repos_root = self
+            .config
+            .get_path(&["worktrees", "repos-root"])
+            .and_then(YamlValue::as_str)?;
+        let workspaces_root = self
+            .config
+            .get_path(&["worktrees", "workspaces-root"])
+            .and_then(YamlValue::as_str)?;
+        Some((repos_root.to_owned(), workspaces_root.to_owned()))
     }
 
     pub fn merge_cwd(&self) -> String {

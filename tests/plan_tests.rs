@@ -319,3 +319,63 @@ repositories:
     // Silence unused import warning for YamlValue if not directly matched
     let _ = YamlValue::Null;
 }
+
+#[test]
+fn worktrees_roots_must_be_paired_and_resolve_relative_paths() {
+    let half_configured = "\
+name: partial-roots
+worktrees:
+  repos-root: ./repos
+repositories:
+  octo/widgets:
+    checkout: ./repos/widgets
+    default-branch: main
+";
+    let errs = load_yaml_errors(half_configured);
+    assert!(
+        errs.contains("worktrees.workspaces-root") && errs.contains("must be set"),
+        "expected unpaired worktrees root error, got: {errs}"
+    );
+
+    let Ok(dir) = TempDir::new() else {
+        return;
+    };
+    let plan_path = dir.path().join("plan.yaml");
+    let valid_yaml = "\
+name: paired-roots
+worktrees:
+  repos-root: ./repos
+  workspaces-root: ./workspaces
+repositories:
+  octo/widgets:
+    checkout: ./repos/widgets
+    default-branch: main
+    worktree-dir: ./custom-wt/widgets
+";
+    assert!(fs::write(&plan_path, valid_yaml).is_ok());
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let home = dir.path().join("home").to_string_lossy().into_owned();
+    let loaded = plan_files::load_plan(&cwd, &home, "plan.yaml");
+    assert!(loaded.is_ok(), "expected valid plan, got: {loaded:?}");
+    if let Ok(plan) = loaded {
+        assert_eq!(
+            plan.worktrees_roots(),
+            Some((
+                dir.path().join("repos").to_string_lossy().into_owned(),
+                dir.path().join("workspaces").to_string_lossy().into_owned(),
+            ))
+        );
+        let manifest = plan.manifest();
+        assert_eq!(
+            manifest
+                .get("octo/widgets")
+                .and_then(|e| e.worktree_dir.as_deref()),
+            Some(
+                dir.path()
+                    .join("custom-wt/widgets")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+    }
+}

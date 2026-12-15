@@ -1079,6 +1079,7 @@ fn run_with_notice_sink<W: Write>(
                     ),
                 };
             }
+            let worktree_path = consumers::canonicalize_path(&worktree_path);
             let (effective, _) = match plan_files::load_plan_with_auth(
                 cwd,
                 home,
