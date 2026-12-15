@@ -24,10 +24,11 @@
 name: null
 
 # The manifest: each repository by "owner/name", with its checkout, a path
-# absolute, relative to the plan file's folder or starting with "~/", and its
-# default branch, a valid branch name that isn't HEAD, FETCH_HEAD or
-# ORIG_HEAD in any case and doesn't start with "-". No two repositories share
-# a checkout, and none is inside another's, checkouts compared without case.
+# absolute, relative to the plan file's folder or starting with "~/", its
+# default branch, a valid branch name that isn't HEAD, FETCH_HEAD or ORIG_HEAD
+# in any case and doesn't start with "-", and optional per-repository
+# "extra-locks" and "worktree-dir" overrides. No two repositories share a
+# checkout, and none is inside another's, checkouts compared without case.
 # For example:
 #   octo/widgets:
 #     checkout: ../widgets
@@ -159,6 +160,22 @@ audit:
 limits:
   # The `nix flake update` commands alive at once in one run.
   updates: 4
+
+# Linked worktree placement for cascade steps. When unconfigured (both roots
+# null and no per-repository `worktree-dir`), step worktrees are placed in a
+# sibling `<repo>.worktrees/<plan>-step-<n>` directory beside each checkout.
+worktrees:
+  # Base directory of primary repository checkouts, absolute, relative to the
+  # plan file's folder or starting with "~/". When paired with
+  # `workspaces-root`, any canonicalized checkout under `repos-root` places its
+  # step worktree at `<workspaces-root>/<relative-path>/<slug>` where `/` in
+  # the branch name is encoded as `--`.
+  # null: disable root-mapped placement.
+  repos-root: null
+  # Base directory for linked step worktrees paired with `repos-root`,
+  # absolute, relative to the plan file's folder or starting with "~/".
+  # null: disable root-mapped placement.
+  workspaces-root: null
 
 # The merge command `run --merge` hands the opened pull requests to.
 merge:

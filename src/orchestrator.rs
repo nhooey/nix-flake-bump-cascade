@@ -269,15 +269,61 @@ fn run_cmd_capture_with_env(
     }
 }
 
-fn step_worktree_path(checkout: &Path, plan_name: &str, step_number: usize) -> PathBuf {
+/// Optional layout-agnostic worktree placement configuration from `plan.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreePlacement<'a> {
+    /// Explicit per-repository parent directory (`repositories.<repo>.worktree-dir`).
+    pub worktree_dir: Option<&'a Path>,
+    /// Paired `(repos-root, workspaces-root)` directories from `worktrees:`.
+    pub roots: Option<(&'a Path, &'a Path)>,
+}
+
+/// Encodes a branch or workspace name into a single flat directory slug by
+/// replacing `/` separators with `--`.
+pub fn encode_workspace_slug(raw: &str) -> String {
+    raw.trim_matches('/').replace('/', "--")
+}
+
+/// Computes the linked worktree path for a cascade step.
+///
+/// Placement precedence:
+/// 1. Explicit per-repository `worktree-dir`: `<worktree-dir>/<flat-slug>`
+/// 2. Configured `worktrees.{repos-root, workspaces-root}` when `checkout`
+///    lies under `repos-root`: `<workspaces-root>/<relative-path>/<flat-slug>`
+/// 3. Neutral sibling fallback: `<parent>/<repo>.worktrees/<plan>-step-<n>`
+///
+/// Any `/` in `branch` is encoded as `--` so the workspace directory is always
+/// a single flat segment.
+pub fn step_worktree_path(
+    checkout: &Path,
+    plan_name: &str,
+    step_number: usize,
+    branch: &str,
+    placement: &WorktreePlacement<'_>,
+) -> PathBuf {
+    let flat_slug = if branch.trim().is_empty() {
+        encode_workspace_slug(&format!("{plan_name}-step-{step_number}"))
+    } else {
+        encode_workspace_slug(branch)
+    };
+    if let Some(wt_dir) = placement.worktree_dir {
+        return wt_dir.join(flat_slug);
+    }
+    if let Some((repos_root, workspaces_root)) = placement.roots
+        && let Ok(rel) = checkout.strip_prefix(repos_root)
+        && rel.components().next().is_some()
+    {
+        return workspaces_root.join(rel).join(flat_slug);
+    }
     let parent = checkout.parent().unwrap_or_else(|| Path::new("."));
     let base_name = checkout
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("repo");
+    let legacy_slug = encode_workspace_slug(&format!("{plan_name}-step-{step_number}"));
     parent
         .join(format!("{base_name}.worktrees"))
-        .join(format!("{plan_name}-step-{step_number}"))
+        .join(legacy_slug)
 }
 
 fn record_phase_started(
@@ -407,8 +453,30 @@ pub fn execute_step_with_env(
         return Err(format!("repository {} not in manifest", step.repository));
     };
 
-    let checkout = PathBuf::from(&repo_entry.checkout);
-    let worktree = step_worktree_path(&checkout, plan.name(), step.number);
+    let checkout = consumers::canonicalize_path(Path::new(&repo_entry.checkout));
+    let wt_dir_canon = repo_entry
+        .worktree_dir
+        .as_deref()
+        .map(|p| consumers::canonicalize_path(Path::new(p)));
+    let roots_canon = plan.worktrees_roots().map(|(repos_root, workspaces_root)| {
+        (
+            consumers::canonicalize_path(Path::new(&repos_root)),
+            consumers::canonicalize_path(Path::new(&workspaces_root)),
+        )
+    });
+    let placement = WorktreePlacement {
+        worktree_dir: wt_dir_canon.as_deref(),
+        roots: roots_canon
+            .as_ref()
+            .map(|(r, w)| (r.as_path(), w.as_path())),
+    };
+    let worktree = step_worktree_path(
+        &checkout,
+        plan.name(),
+        step.number,
+        &step.branch,
+        &placement,
+    );
 
     // 1. worktree phase
     record_phase_started(files, &step.id, "worktree", me, Some(&worktree))?;
@@ -442,6 +510,17 @@ pub fn execute_step_with_env(
             }
             let _ = run_cmd_capture("git", &["worktree", "prune"], &checkout);
         }
+    }
+    if let Some(parent) = worktree.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return Err(fail_phase(
+            files,
+            &step.id,
+            "conflict",
+            "worktree",
+            format!("failed to create {}: {err}", parent.display()),
+        ));
     }
     if let Err(err) = run_cmd_capture(
         "git",
@@ -978,5 +1057,87 @@ pub fn run_cascade_with_lane(
             stdout: String::new(),
             stderr: format!("{err}\n"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_workspace_slug_slashes_as_double_dash() {
+        assert_eq!(
+            encode_workspace_slug("feat/unified-code-layout"),
+            "feat--unified-code-layout"
+        );
+        assert_eq!(
+            encode_workspace_slug("cascade/weekly/sub/flake"),
+            "cascade--weekly--sub--flake"
+        );
+        assert_eq!(encode_workspace_slug("plain-slug"), "plain-slug");
+    }
+
+    #[test]
+    fn maps_configured_repos_root_to_workspaces_root_with_flat_slug() {
+        let repos_root = Path::new("/srv/repos");
+        let workspaces_root = Path::new("/srv/workspaces");
+        let placement = WorktreePlacement {
+            worktree_dir: None,
+            roots: Some((repos_root, workspaces_root)),
+        };
+
+        let single_ns = Path::new("/srv/repos/host.example/octo/widgets");
+        assert_eq!(
+            step_worktree_path(single_ns, "weekly", 1, "cascade/weekly/root", &placement),
+            PathBuf::from("/srv/workspaces/host.example/octo/widgets/cascade--weekly--root")
+        );
+
+        let multi_ns = Path::new("/srv/repos/host.example/org/team/sub/widgets");
+        assert_eq!(
+            step_worktree_path(multi_ns, "weekly", 2, "feat/bump-deps", &placement),
+            PathBuf::from("/srv/workspaces/host.example/org/team/sub/widgets/feat--bump-deps")
+        );
+
+        assert_eq!(
+            step_worktree_path(single_ns, "weekly", 3, "", &placement),
+            PathBuf::from("/srv/workspaces/host.example/octo/widgets/weekly-step-3")
+        );
+    }
+
+    #[test]
+    fn per_repo_worktree_dir_overrides_roots_and_fallback() {
+        let placement = WorktreePlacement {
+            worktree_dir: Some(Path::new("/srv/custom-wt/widgets")),
+            roots: Some((Path::new("/srv/repos"), Path::new("/srv/workspaces"))),
+        };
+        let checkout = Path::new("/srv/repos/host.example/octo/widgets");
+        assert_eq!(
+            step_worktree_path(checkout, "weekly", 1, "cascade/weekly/root", &placement),
+            PathBuf::from("/srv/custom-wt/widgets/cascade--weekly--root")
+        );
+    }
+
+    #[test]
+    fn retains_neutral_worktrees_fallback_when_unconfigured_or_outside_repos_root() {
+        let checkout = Path::new("/srv/checkouts/widgets");
+        assert_eq!(
+            step_worktree_path(
+                checkout,
+                "weekly",
+                1,
+                "cascade/weekly/root",
+                &WorktreePlacement::default(),
+            ),
+            PathBuf::from("/srv/checkouts/widgets.worktrees/weekly-step-1")
+        );
+
+        let placement = WorktreePlacement {
+            worktree_dir: None,
+            roots: Some((Path::new("/srv/repos"), Path::new("/srv/workspaces"))),
+        };
+        assert_eq!(
+            step_worktree_path(checkout, "weekly", 1, "cascade/weekly/root", &placement),
+            PathBuf::from("/srv/checkouts/widgets.worktrees/weekly-step-1")
+        );
     }
 }

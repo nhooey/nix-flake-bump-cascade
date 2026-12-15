@@ -281,6 +281,17 @@ pub fn select_direct_consumers(
     Ok(filtered)
 }
 
+/// Resolves symlinks in `path` via `std::fs::canonicalize` before passing it to
+/// Nix (`path:<dir>` flake URLs or evaluation working directories), falling
+/// back to `path` unchanged if it does not exist on disk.
+///
+/// Nix's `path:` fetcher rejects paths traversing symlinks (such as symlinked
+/// checkouts or view directories), so canonicalizing first prevents
+/// `nix eval path:<symlink>` failures.
+pub fn canonicalize_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Returns the filesystem directory containing the consumer's `flake.nix`.
 pub fn consumer_flake_dir(consumer: &ConsumerTarget) -> PathBuf {
     if consumer.dir == "." {
@@ -290,7 +301,9 @@ pub fn consumer_flake_dir(consumer: &ConsumerTarget) -> PathBuf {
     }
 }
 
-/// Builds the bounded `nix-fast-build` argument list for a consumer flake.
+/// Builds the bounded `nix-fast-build` argument list for a consumer flake,
+/// canonicalizing `worktree_path` before formatting `path:<dir>` so symlinked
+/// paths resolve to their real filesystem target.
 pub fn build_nix_fast_build_args(
     consumer: &ConsumerTarget,
     worktree_path: &Path,
@@ -306,7 +319,8 @@ pub fn build_nix_fast_build_args(
     args.push(config.eval_workers.to_string());
     args.push("--eval-max-memory-size".to_owned());
     args.push(config.eval_max_memory_size.to_string());
-    let override_url = format!("path:{}", worktree_path.display());
+    let canonical_worktree = canonicalize_path(worktree_path);
+    let override_url = format!("path:{}", canonical_worktree.display());
     for input_name in &consumer.input_names {
         args.push("--override-input".to_owned());
         args.push(input_name.clone());
@@ -325,16 +339,17 @@ pub fn load_manifest_locks(plan: &EffectivePlan) -> Result<Vec<FlakeLockEntry>, 
 
     let mut entries = Vec::new();
     for (repo_name, repo_entry) in repos {
-        let checkout = Path::new(&repo_entry.checkout);
-        if !checkout.is_dir() {
+        let checkout_raw = Path::new(&repo_entry.checkout);
+        if !checkout_raw.is_dir() {
             return Err(format!(
                 "checkout for {repo_name} does not exist: {}",
                 repo_entry.checkout
             ));
         }
+        let checkout = canonicalize_path(checkout_raw);
         let skipped: BTreeSet<String> = plan.skipped_flakes(repo_name).into_iter().collect();
         let mut dirs_set: BTreeSet<String> = match plan.flake_directories(repo_name) {
-            FlakeDirsConfig::Discover => convergence::discover_lock_dirs(checkout)
+            FlakeDirsConfig::Discover => convergence::discover_lock_dirs(&checkout)
                 .map_err(|err| format!("{repo_name}: {err}"))?
                 .into_iter()
                 .filter(|d| !skipped.contains(d))
@@ -355,7 +370,7 @@ pub fn load_manifest_locks(plan: &EffectivePlan) -> Result<Vec<FlakeLockEntry>, 
             entries.push(FlakeLockEntry {
                 repository: repo_name.clone(),
                 dir,
-                checkout: checkout.to_path_buf(),
+                checkout: checkout.clone(),
                 lock: lock_val,
             });
         }
@@ -373,12 +388,13 @@ pub fn run_consumer_smoke(
     config: &ConsumerEvalConfig,
     child_env: &BTreeMap<String, String>,
 ) -> ConsumerSmokeReport {
+    let canonical_worktree = canonicalize_path(worktree);
     let mut results = Vec::new();
     let mut all_green = true;
 
     for consumer in consumers {
-        let flake_dir = consumer_flake_dir(consumer);
-        let args = build_nix_fast_build_args(consumer, worktree, config);
+        let flake_dir = canonicalize_path(&consumer_flake_dir(consumer));
+        let args = build_nix_fast_build_args(consumer, &canonical_worktree, config);
         let mut cmd = Command::new(&config.nix_fast_build_bin);
         cmd.args(&args).current_dir(&flake_dir);
         if !child_env.is_empty() {
@@ -489,7 +505,7 @@ pub fn run_consumer_smoke(
         green: all_green,
         target: target.to_owned(),
         target_dir: flake_ref::normalize_dir(Some(target_dir)),
-        worktree: worktree.display().to_string(),
+        worktree: canonical_worktree.display().to_string(),
         results,
     }
 }
@@ -505,11 +521,11 @@ pub fn check_manifest_follows_metadata(
     let entries = load_manifest_locks(plan).map_err(|e| vec![e])?;
     let mut failures = Vec::new();
     for entry in entries {
-        let flake_dir = if entry.dir == "." {
+        let flake_dir = canonicalize_path(&if entry.dir == "." {
             entry.checkout.clone()
         } else {
             entry.checkout.join(&entry.dir)
-        };
+        });
         let label = if entry.dir == "." {
             entry.repository.clone()
         } else {
@@ -679,5 +695,38 @@ mod tests {
                 vec!["warning: input 'foo/bar' follows a non-existent input 'baz'".to_owned()]
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalizes_symlinked_worktree_before_building_path_url() {
+        let Ok(tmp) = tempfile::TempDir::new() else {
+            return;
+        };
+        let real_wt = tmp.path().join("workspaces/org/lib/feat--candidate");
+        assert!(std::fs::create_dir_all(&real_wt).is_ok());
+        let links_dir = tmp.path().join("links/org");
+        assert!(std::fs::create_dir_all(&links_dir).is_ok());
+        let symlink_wt = links_dir.join("lib-candidate");
+        assert!(std::os::unix::fs::symlink(&real_wt, &symlink_wt).is_ok());
+
+        let consumer = ConsumerTarget {
+            repository: "octo/consumer-a".to_owned(),
+            dir: ".".to_owned(),
+            checkout: tmp.path().join("repos/org/consumer-a"),
+            input_names: vec!["lib".to_owned()],
+        };
+        let cfg = ConsumerEvalConfig::default();
+        let args = build_nix_fast_build_args(&consumer, &symlink_wt, &cfg);
+        let canonical_real = std::fs::canonicalize(&real_wt).unwrap_or_else(|_| real_wt.clone());
+        let expected = format!("path:{}", canonical_real.display());
+        assert!(
+            args.contains(&expected),
+            "expected canonical override URL {expected}, got args: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("links/org")),
+            "override URL must not pass through symlink: {args:?}"
+        );
     }
 }

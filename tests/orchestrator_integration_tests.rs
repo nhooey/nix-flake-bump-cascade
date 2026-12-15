@@ -1237,3 +1237,177 @@ check:
         status_out.stdout
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_places_worktree_under_configured_workspaces_root_through_symlink() {
+    let Ok(dir) = TempDir::new() else {
+        return;
+    };
+    let root = dir.path();
+
+    let bare = root.join("origin/consumer.git");
+    let repos_root = root.join("repos");
+    let workspaces_root = root.join("workspaces");
+    let real_checkout = repos_root.join("host.example/octo/consumer");
+    let links_dir = root.join("links/octo");
+    assert!(fs::create_dir_all(&bare).is_ok());
+    assert!(fs::create_dir_all(&real_checkout).is_ok());
+    assert!(fs::create_dir_all(&links_dir).is_ok());
+
+    let symlink_checkout = links_dir.join("consumer");
+    assert!(std::os::unix::fs::symlink(&real_checkout, &symlink_checkout).is_ok());
+
+    run_git(&bare, &["init", "--bare", "-b", "main"]);
+    run_git(&real_checkout, &["init", "-b", "main"]);
+    run_git(
+        &real_checkout,
+        &["remote", "add", "origin", &bare.to_string_lossy()],
+    );
+
+    let initial_lock = json!({
+        "nodes": {
+            "root": { "inputs": { "leaf": "leaf" } },
+            "leaf": {
+                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
+                "locked": {
+                    "type": "github",
+                    "owner": "octo",
+                    "repo": "leaf",
+                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "lastModified": 1_700_000_000,
+                    "narHash": "sha256-AAAA"
+                }
+            }
+        },
+        "root": "root",
+        "version": 7
+    });
+    assert!(
+        fs::write(
+            real_checkout.join("flake.lock"),
+            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
+        )
+        .is_ok()
+    );
+    run_git(&real_checkout, &["add", "flake.lock"]);
+    run_git(&real_checkout, &["commit", "-m", "Initial flake.lock"]);
+    run_git(&real_checkout, &["push", "-u", "origin", "main"]);
+
+    let bin_dir = root.join("bin");
+    assert!(fs::create_dir_all(&bin_dir).is_ok());
+    write_executable(
+        &bin_dir.join("nix"),
+        "#!/bin/sh\n\
+         cat > flake.lock <<'EOF'\n\
+         {\"nodes\":{\"root\":{\"inputs\":{\"leaf\":\"leaf\"}},\"leaf\":{\"original\":{\"type\":\"github\",\"owner\":\"octo\",\"repo\":\"leaf\"},\"locked\":{\"type\":\"github\",\"owner\":\"octo\",\"repo\":\"leaf\",\"rev\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}},\"root\":\"root\",\"version\":7}\n\
+         EOF\n\
+         exit 0\n",
+    );
+    let marshal_stub = bin_dir.join("git-marshal");
+    write_executable(
+        &marshal_stub,
+        "#!/bin/sh\necho \"https://github.com/octo/consumer/pull/42\"\n",
+    );
+
+    let leaf_checkout = repos_root.join("host.example/octo/leaf");
+    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
+    let plan_yaml = format!(
+        "name: placement-test\n\
+         worktrees:\n\
+         \x20\x20repos-root: {}\n\
+         \x20\x20workspaces-root: {}\n\
+         repositories:\n\
+         \x20\x20octo/leaf:\n\
+         \x20\x20\x20\x20checkout: {}\n\
+         \x20\x20\x20\x20default-branch: main\n\
+         \x20\x20octo/consumer:\n\
+         \x20\x20\x20\x20checkout: {}\n\
+         \x20\x20\x20\x20default-branch: main\n\
+         pull-request:\n\
+         \x20\x20branch: cascade/{{name}}/{{dirs}}\n\
+         check:\n\
+         \x20\x20default: \"true\"\n",
+        repos_root.display(),
+        workspaces_root.display(),
+        leaf_checkout.display(),
+        symlink_checkout.display(),
+    );
+    let plan_path = root.join("plan.yaml");
+    assert!(fs::write(&plan_path, plan_yaml).is_ok());
+
+    let snapshot = json!({
+        "repositories": {
+            "octo/leaf": {
+                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
+            },
+            "octo/consumer": {
+                "tip": "cccccccccccccccccccccccccccccccccccccccc",
+                "flakes": { ".": initial_lock }
+            }
+        },
+        "compares": [
+            {
+                "repository": "octo/leaf",
+                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "files": ["src/default.nix"]
+            }
+        ]
+    });
+
+    let effective = plan_files::load_plan(
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &plan_path.to_string_lossy(),
+    );
+    assert!(effective.is_ok(), "plan load failed: {effective:?}");
+    let Ok(plan) = effective else {
+        return;
+    };
+
+    let state_home = root.join("state");
+    let env = BTreeMap::from([(
+        "XDG_STATE_HOME".to_owned(),
+        state_home.to_string_lossy().into_owned(),
+    )]);
+    let state_root = state_folder::state_root(&env);
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let child_env = BTreeMap::from([("PATH".to_owned(), path_env)]);
+
+    let outcome = orchestrator::run_cascade_with_env(
+        &plan,
+        &plan_path.to_string_lossy(),
+        &snapshot,
+        &nix_flake_bump_cascade::convergence::PinMap::default(),
+        &state_root,
+        false,
+        false,
+        &marshal_stub.to_string_lossy(),
+        &child_env,
+    );
+    assert_eq!(outcome.exit_code, 3, "stderr: {}", outcome.stderr);
+
+    let expected_ws =
+        workspaces_root.join("host.example/octo/consumer/cascade--placement-test--root");
+    assert!(
+        expected_ws.is_dir(),
+        "expected configured flat workspace at {}",
+        expected_ws.display()
+    );
+    assert!(
+        !repos_root
+            .join("host.example/octo/consumer.worktrees")
+            .exists(),
+        "must not allocate sibling .worktrees directory when worktrees roots are configured"
+    );
+    assert!(
+        !links_dir.join("consumer.worktrees").exists(),
+        "must not allocate sibling .worktrees directory beside symlink"
+    );
+}
