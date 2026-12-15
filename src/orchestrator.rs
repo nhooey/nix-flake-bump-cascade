@@ -13,6 +13,7 @@ use crate::consumers;
 use crate::convergence::PinMap;
 use crate::journal;
 use crate::plan::EffectivePlan;
+use crate::resource_gate;
 use crate::state_folder::{self, RunFiles};
 use crate::step_states::{self, FoldStep, RunIdentity, StepState};
 use crate::steps::{self, Derivation, Step};
@@ -239,6 +240,35 @@ fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path) -> Result<String, S
     run_cmd_capture_with_env(program, args, cwd, &BTreeMap::new())
 }
 
+fn run_gated_cmd_capture_with_env(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    child_env: &BTreeMap<String, String>,
+    task_epoch_ms: u64,
+) -> Result<String, String> {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut cmd =
+        resource_gate::build_gated_command(program, &owned_args, cwd, child_env, task_epoch_ms);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run {program}: {e}"))?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() {
+        Ok(combined)
+    } else {
+        Err(format!(
+            "{program} {} exited {}:\n{combined}",
+            args.join(" "),
+            output.status
+        ))
+    }
+}
+
 fn run_cmd_capture_with_env(
     program: &str,
     args: &[&str],
@@ -438,12 +468,14 @@ pub fn execute_step(
 pub fn execute_step_with_env(
     plan: &EffectivePlan,
     files: &RunFiles,
-    checks_root: &Path,
+    _checks_root: &Path,
     step: &Step,
     me: &RunIdentity,
     marshal_bin: &str,
     child_env: &BTreeMap<String, String>,
 ) -> Result<PrSyncResult, String> {
+    let task_epoch_ms = resource_gate::resolve_run_task_epoch_ms(child_env);
+    let batch_child_env = resource_gate::batch_env(child_env, task_epoch_ms);
     let manifest = plan.manifest();
     let Some(repo_entry) = manifest
         .iter()
@@ -556,7 +588,7 @@ pub fn execute_step_with_env(
             args.push(inp.name.clone());
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match run_cmd_capture_with_env("nix", &arg_refs, &flake_dir, child_env) {
+        match run_cmd_capture_with_env("nix", &arg_refs, &flake_dir, &batch_child_env) {
             Ok(out) => {
                 if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
                     let msg = consumers::format_stale_follows_error(
@@ -575,41 +607,40 @@ pub fn execute_step_with_env(
     let update_log = write_phase_log(files, &step.id, "update", &update_output);
     record_phase_done(files, &step.id, "update", None, Some(&update_log))?;
 
-    // 3. check phase (bounded by state root's check slots)
+    // 3. check phase (delegated to resource-gate batch queue when available)
     record_phase_started(files, &step.id, "check", me, Some(&worktree))?;
     let check_cmd = plan.check_command(&step.repository);
-    let check_res =
-        state_folder::with_check_slot(checks_root, state_folder::MACHINE_CHECKS, |_| {
-            let mut combined = String::new();
-            for sf in &step.flakes {
-                let flake_dir = if sf.dir == "." {
-                    worktree.clone()
-                } else {
-                    worktree.join(&sf.dir)
-                };
-                let out =
-                    run_cmd_capture_with_env("bash", &["-c", &check_cmd], &flake_dir, child_env)?;
-                if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
-                    return Err(consumers::format_stale_follows_error(
-                        &format!("{} ({})", step.repository, sf.dir),
-                        &warnings,
-                    ));
-                }
-                combined.push_str(&out);
+    let check_res: Result<String, String> = (|| {
+        let mut combined = String::new();
+        for sf in &step.flakes {
+            let flake_dir = if sf.dir == "." {
+                worktree.clone()
+            } else {
+                worktree.join(&sf.dir)
+            };
+            let out = run_gated_cmd_capture_with_env(
+                "bash",
+                &["-c", &check_cmd],
+                &flake_dir,
+                &batch_child_env,
+                task_epoch_ms,
+            )?;
+            if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
+                return Err(consumers::format_stale_follows_error(
+                    &format!("{} ({})", step.repository, sf.dir),
+                    &warnings,
+                ));
             }
-            Ok::<String, String>(combined)
-        })
-        .map_err(|e| e.to_string())?;
+            combined.push_str(&out);
+        }
+        Ok(combined)
+    })();
 
     match check_res {
-        None => {
-            let msg = "no check slot available".to_owned();
-            return Err(fail_phase(files, &step.id, "check", "check", msg));
-        }
-        Some(Err(err)) => {
+        Err(err) => {
             return Err(fail_phase(files, &step.id, "check", "check", err));
         }
-        Some(Ok(out)) => {
+        Ok(out) => {
             let check_log = write_phase_log(files, &step.id, "check", &out);
             record_phase_done(files, &step.id, "check", None, Some(&check_log))?;
         }
@@ -917,6 +948,9 @@ pub fn run_cascade_with_lane(
             format!("{}\n", warnings.join("\n"))
         };
 
+        let run_task_epoch_ms = resource_gate::resolve_run_task_epoch_ms(child_env);
+        let run_child_env = resource_gate::batch_env(child_env, run_task_epoch_ms);
+
         for step in &derivation.steps {
             let is_ready = initial_states
                 .get(&step.id)
@@ -931,7 +965,7 @@ pub fn run_cascade_with_lane(
                 step,
                 &me,
                 marshal_bin,
-                child_env,
+                &run_child_env,
             ) {
                 Ok(pr_res) => {
                     stdout.push_str(&format!(

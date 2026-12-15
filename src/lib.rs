@@ -13,6 +13,7 @@ pub mod lock;
 pub mod orchestrator;
 pub mod plan;
 pub mod plan_files;
+pub mod resource_gate;
 pub mod state_folder;
 pub mod step_states;
 pub mod steps;

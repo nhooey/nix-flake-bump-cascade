@@ -18,6 +18,7 @@ use crate::convergence;
 use crate::flake_ref;
 use crate::lock;
 use crate::plan::{EffectivePlan, FlakeDirsConfig};
+use crate::resource_gate;
 
 /// Default `nix-eval-jobs` worker cap (safe on Apple Silicon).
 pub const DEFAULT_EVAL_WORKERS: usize = 4;
@@ -389,17 +390,20 @@ pub fn run_consumer_smoke(
     child_env: &BTreeMap<String, String>,
 ) -> ConsumerSmokeReport {
     let canonical_worktree = canonicalize_path(worktree);
+    let task_epoch_ms = resource_gate::resolve_run_task_epoch_ms(child_env);
     let mut results = Vec::new();
     let mut all_green = true;
 
     for consumer in consumers {
         let flake_dir = canonicalize_path(&consumer_flake_dir(consumer));
         let args = build_nix_fast_build_args(consumer, &canonical_worktree, config);
-        let mut cmd = Command::new(&config.nix_fast_build_bin);
-        cmd.args(&args).current_dir(&flake_dir);
-        if !child_env.is_empty() {
-            cmd.envs(child_env);
-        }
+        let mut cmd = resource_gate::build_gated_command(
+            &config.nix_fast_build_bin,
+            &args,
+            &flake_dir,
+            child_env,
+            task_epoch_ms,
+        );
         if config.abort_on_warn {
             cmd.env("NIX_ABORT_ON_WARN", "1");
         }
