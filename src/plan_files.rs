@@ -12,9 +12,9 @@ use crate::auth::{self, AuthConfig};
 use crate::plan::{self, EffectivePlan, EffectivePlanInput, Layer, YamlValue};
 
 /// The shipped `defaults.yaml` embedded at compile time.
-pub const DEFAULTS_TEXT: &str = include_str!("../resources/nix-flake-bump-cascade/defaults.yaml");
+pub const DEFAULTS_TEXT: &str = include_str!("../config/defaults.yaml");
 
-const DEFAULTS_SOURCE: &str = "defaults: resources/nix-flake-bump-cascade/defaults.yaml";
+const DEFAULTS_SOURCE: &str = "defaults: config/defaults.yaml";
 
 /// Parses the embedded shipped defaults into a `Layer`.
 pub fn defaults_layer() -> Result<Layer, String> {

@@ -79,13 +79,13 @@ fn write_executable(path: &Path, content: &str) {
 
 #[test]
 fn take_snapshot_collects_tips_locks_extra_refs_and_compares() {
-    let Some(plan) = build_plan(include_str!("../test/resources/forge/live-plan.yaml")) else {
+    let Some(plan) = build_plan(include_str!("../tests/fixtures/forge/live-plan.yaml")) else {
         return;
     };
 
     let leaf_release_tip = "dddddddddddddddddddddddddddddddddddddddd";
     let api =
-        FakeForge::from_json_fixture(include_str!("../test/resources/forge/live-responses.json"));
+        FakeForge::from_json_fixture(include_str!("../tests/fixtures/forge/live-responses.json"));
 
     let snap = forge::take_snapshot_with(&plan, &api);
     assert!(snap.is_ok(), "take_snapshot_with failed: {snap:?}");
@@ -108,7 +108,7 @@ fn take_snapshot_collects_tips_locks_extra_refs_and_compares() {
 
 #[test]
 fn take_snapshot_handles_unrelated_history_on_renamed_repo() {
-    let Some(plan) = build_plan(include_str!("../test/resources/forge/rename-plan.yaml")) else {
+    let Some(plan) = build_plan(include_str!("../tests/fixtures/forge/rename-plan.yaml")) else {
         return;
     };
 
@@ -116,7 +116,7 @@ fn take_snapshot_handles_unrelated_history_on_renamed_repo() {
     let old_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     let api = FakeForge::from_json_fixture(include_str!(
-        "../test/resources/forge/rename-responses.json"
+        "../tests/fixtures/forge/rename-responses.json"
     ))
     .on_err(
         &format!("repos/octo/new-leaf/compare/{old_rev}...{new_tip}"),
@@ -152,7 +152,7 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     assert!(fs::create_dir_all(&consumer_checkout).is_ok());
 
     let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../test/resources/forge/live-cli-plan.yaml")
+    let plan_yaml = include_str!("../tests/fixtures/forge/live-cli-plan.yaml")
         .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
         .replace(
             "__CONSUMER_CHECKOUT__",
@@ -168,13 +168,13 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     assert!(
         fs::write(
             &gh_responses,
-            include_str!("../test/resources/forge/gh-stub-responses.json")
+            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
         )
         .is_ok()
     );
 
     // Stubbed `gh` answering `gh api` endpoints for octo/leaf and octo/consumer.
-    write_executable(&gh_stub, include_str!("../test/resources/forge/gh-stub.sh"));
+    write_executable(&gh_stub, include_str!("../tests/fixtures/forge/gh-stub.sh"));
 
     let env = BTreeMap::from([
         (
@@ -280,7 +280,7 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
     let failing_gh = bin_dir.join("gh-fail");
     write_executable(
         &failing_gh,
-        include_str!("../test/resources/forge/gh-fail.sh"),
+        include_str!("../tests/fixtures/forge/gh-fail.sh"),
     );
     let fail_env = BTreeMap::from([(
         "GH_BIN".to_owned(),

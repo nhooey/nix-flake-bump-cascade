@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 fn fixture_plan_path(name: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test/resources/plans")
+        .join("tests/fixtures/plans")
         .join(name)
         .to_string_lossy()
         .into_owned()
@@ -297,7 +297,7 @@ repositories:
     assert!(!cfg_out.stdout.contains("git-merge-train"));
 
     let snap_path = Path::new(cwd)
-        .join("test/resources/snapshot-example.json")
+        .join("tests/fixtures/snapshot-example.json")
         .to_string_lossy()
         .into_owned();
     let snap_out = cli::run_with_context(
