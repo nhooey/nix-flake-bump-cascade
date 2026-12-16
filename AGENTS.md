@@ -16,22 +16,22 @@ The program, `nix-flake-bump-cascade`, is a compiled Rust CLI structured as a pu
   - `lock.rs`: reads `flake.lock` JSON through each node's `inputs`, skipping `follows` paths, validating structure, and traversing transitive nodes depth-first.
   - `template.rs`: parses and renders `{field}` plan templates with `{{` / `}}` literal braces.
   - `plan.rs`: pure plan schema, strict YAML parsing (`serde_yaml_ng` with hygiene checks rejecting anchors, aliases, tags, merge keys, duplicate keys, complex keys, and multi-document streams), layer merging over shipped defaults, validation, and step branch clash checks.
-  - `plan_files.rs`: reads embedded `resources/nix-flake-bump-cascade/defaults.yaml`, optional XDG user `config.yaml` via `cli-plugin-config`, the plan file, any `repositories-from` manifest file, and `NIX_FLAKE_BUMP_CASCADE__*` env / `--set` CLI overrides.
+  - `plan_files.rs`: reads embedded `config/defaults.yaml`, optional XDG user `config.yaml` via `cli-plugin-config`, the plan file, any `repositories-from` manifest file, and `NIX_FLAKE_BUMP_CASCADE__*` env / `--set` CLI overrides.
   - `steps.rs`: pure DAG derivation of cascade steps, leaves-first topological rounds, cut edges, unreachable transitive nodes, SCC cycle diagnostics, target resolution, and human/JSON rendering.
   - `journal.rs`: append-only JSONL event validation, cut-line recovery, and OS-locked file reader/writer.
   - `step_states.rs`: pure fold from journal events across snapshot epochs to each step's derived state (`pending`, `running`, `opened`, `merged`, `failed`, `blocked`, `skipped`).
   - `state_folder.rs`: XDG state root paths, OS-locked `run.lock` / `run.json`, and `.checks/` bounded concurrency slots (at most 2 concurrent checks per state root).
   - `orchestrator.rs`: thin effectful shell for step execution, `git-marshal sync` PR creation/body syncing, `merge-list.txt` generation, and configured `merge.command` wave merging (`null` by default).
   - `cli.rs` / `main.rs`: `clap` CLI exposing `plan`, `run`, `status`, `skip`, `retry`, `verify`, `verify-consumers`, `audit`, and `config {show, check, print-default}` with global `--set <key.path=yaml_value>` and `--quiet`.
-- `resources/nix-flake-bump-cascade/defaults.yaml`: the shipped defaults file embedded at compile time, every key documented with a comment.
-- `tests/`: offline Rust integration tests (`auth_tests.rs`, `convergence_tests.rs`, `forge_tests.rs`, `plan_tests.rs`, `steps_tests.rs`, `journal_and_states_tests.rs`, `orchestrator_integration_tests.rs`) using local bare Git repositories, fixtures under `test/resources/`, and stubbed `gh` / `nix` / `secretspec` / `git-marshal` binaries.
+- `config/defaults.yaml`: the shipped defaults file embedded at compile time, every key documented with a comment.
+- `tests/`: offline Rust integration tests (`auth_tests.rs`, `convergence_tests.rs`, `forge_tests.rs`, `plan_tests.rs`, `steps_tests.rs`, `journal_and_states_tests.rs`, `orchestrator_integration_tests.rs`) using local bare Git repositories, fixtures under `tests/fixtures/`, and stubbed `gh` / `nix` / `secretspec` / `git-marshal` binaries.
 
 ## Build and test
 
 - `nix develop`: enters the dev shell with `cargo`, `clippy`, `rustc`, `rustfmt`, `git`, `nixfmt`, and `treefmt`.
 - `cargo test --workspace`: runs all unit and offline integration tests.
 - `cargo clippy --all-targets -- -D warnings`: runs Clippy with warnings denied.
-- `nix fmt`: formats Nix (`nixfmt`), Rust (`rustfmt`), and Markdown/JSON/YAML (`prettier`), leaving `test/resources/**` untouched.
+- `nix fmt`: formats Nix (`nixfmt`), Rust (`rustfmt`), and Markdown/JSON/YAML (`prettier`), leaving `tests/fixtures/**` untouched.
 - `nix flake check`: builds the `crane` package and runs `package`, `package-runs`, `crate-tests`, `crate-clippy`, and `treefmt`.
 
 ## Commands

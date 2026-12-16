@@ -21,11 +21,6 @@
     };
 
     crane.url = "github:ipetkov/crane";
-
-    treefmt-nix = {
-      url = "github:numtide/treefmt-nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -37,13 +32,28 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = import systems;
 
+      # Partition development-only outputs (`checks`, `devShells`, `formatter`)
+      # into `./dev`, keeping `treefmt-nix` out of the root `flake.lock` for
+      # downstream consumers.
       imports = [
-        inputs.treefmt-nix.flakeModule
+        inputs.flake-parts.flakeModules.partitions
       ];
+
+      partitionedAttrs = {
+        checks = "dev";
+        devShells = "dev";
+        formatter = "dev";
+      };
+
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module = {
+          imports = [ ./dev/flake-module.nix ];
+        };
+      };
 
       perSystem =
         {
-          config,
           lib,
           pkgs,
           ...
@@ -52,7 +62,7 @@
           craneLib = inputs.crane.mkLib pkgs;
           crateVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
 
-          # Include `resources/` and `test/resources/` alongside Cargo sources so
+          # Include `config/` and `tests/fixtures/` alongside Cargo sources so
           # `include_str!` and offline integration tests have their fixtures.
           craneChecks = inputs.cli-plugins.lib.mkCraneChecks {
             inherit pkgs lib craneLib;
@@ -60,8 +70,8 @@
             pname = "nix-flake-bump-cascade";
             version = crateVersion;
             extraFilesets = [
-              ./resources
-              ./test/resources
+              ./config
+              ./tests/fixtures
             ];
             extraPackageArgs = {
               meta = {
@@ -80,53 +90,13 @@
           };
         in
         {
+          _module.args.cargoWorkspace = {
+            inherit crateVersion craneChecks;
+          };
+
           packages = {
             nix-flake-bump-cascade = craneChecks.package;
             default = craneChecks.package;
-          };
-
-          checks = {
-            package = config.packages.default;
-
-            package-runs = pkgs.testers.testVersion {
-              package = config.packages.default;
-              version = crateVersion;
-            };
-
-            crate-tests = craneChecks.nextest;
-
-            crate-clippy = craneChecks.clippy;
-          };
-
-          treefmt = {
-            projectRootFile = "flake.nix";
-            programs = {
-              nixfmt.enable = true;
-              rustfmt.enable = true;
-              prettier.enable = true;
-            };
-            # Test fixtures are compared byte for byte, and some are malformed
-            # on purpose.
-            settings.global.excludes = [
-              ".agents/**"
-              ".claude/**"
-              "test/resources/**"
-            ];
-          };
-
-          devShells.default = pkgs.mkShell {
-            name = "nix-flake-bump-cascade-dev";
-            packages = [
-              pkgs.cargo
-              pkgs.cargo-nextest
-              pkgs.clippy
-              pkgs.git
-              pkgs.jq
-              pkgs.nixfmt
-              pkgs.rustc
-              pkgs.rustfmt
-              config.treefmt.build.wrapper
-            ];
           };
         };
     };

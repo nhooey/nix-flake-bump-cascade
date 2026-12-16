@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 /// Application identifier for XDG paths and `NIX_FLAKE_BUMP_CASCADE__*` env overrides.
 pub const APP_NAME: &str = "nix-flake-bump-cascade";
 
-/// Default `plugins:` and `capabilities:` YAML matching `resources/nix-flake-bump-cascade/defaults.yaml`.
+/// Default `plugins:` and `capabilities:` YAML matching `config/defaults.yaml`.
 pub const AUTH_DEFAULTS_YAML: &str = r#"plugins:
   env:
     variables: [GH_TOKEN, GITHUB_TOKEN]

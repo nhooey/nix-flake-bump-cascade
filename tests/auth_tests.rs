@@ -8,15 +8,15 @@ use nix_flake_bump_cascade::{cli, journal, plan_files, state_folder, steps};
 use tempfile::TempDir;
 
 const SECRETSPEC_GITHUB_TOKEN_TOML: &str =
-    include_str!("../test/resources/auth/secretspec-github-token.toml");
-const SECRETSPEC_TRAP_SH: &str = include_str!("../test/resources/auth/secretspec-trap.sh");
-const SECRETSPEC_STUB_SH: &str = include_str!("../test/resources/auth/secretspec-stub.sh");
-const GH_ENV_STUB_SH: &str = include_str!("../test/resources/auth/gh-env-stub.sh");
-const NIX_STUB_SH: &str = include_str!("../test/resources/auth/nix-stub.sh");
-const GIT_MARSHAL_STUB_SH: &str = include_str!("../test/resources/auth/git-marshal-stub.sh");
-const LEAF_FLAKE_LOCK: &str = include_str!("../test/resources/auth/leaf-flake.lock");
-const CONSUMER_FLAKE_LOCK: &str = include_str!("../test/resources/auth/consumer-flake.lock");
-const AUTH_SNAPSHOT_JSON: &str = include_str!("../test/resources/auth/snapshot.json");
+    include_str!("../tests/fixtures/auth/secretspec-github-token.toml");
+const SECRETSPEC_TRAP_SH: &str = include_str!("../tests/fixtures/auth/secretspec-trap.sh");
+const SECRETSPEC_STUB_SH: &str = include_str!("../tests/fixtures/auth/secretspec-stub.sh");
+const GH_ENV_STUB_SH: &str = include_str!("../tests/fixtures/auth/gh-env-stub.sh");
+const NIX_STUB_SH: &str = include_str!("../tests/fixtures/auth/nix-stub.sh");
+const GIT_MARSHAL_STUB_SH: &str = include_str!("../tests/fixtures/auth/git-marshal-stub.sh");
+const LEAF_FLAKE_LOCK: &str = include_str!("../tests/fixtures/auth/leaf-flake.lock");
+const CONSUMER_FLAKE_LOCK: &str = include_str!("../tests/fixtures/auth/consumer-flake.lock");
+const AUTH_SNAPSHOT_JSON: &str = include_str!("../tests/fixtures/auth/snapshot.json");
 
 fn write_executable(path: &Path, content: &str) {
     assert!(fs::write(path, content).is_ok());
@@ -47,7 +47,7 @@ fn setup_plan_and_snapshot(root: &Path) -> (String, String) {
     assert!(fs::create_dir_all(&consumer_checkout).is_ok());
 
     let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../test/resources/forge/live-cli-plan.yaml")
+    let plan_yaml = include_str!("../tests/fixtures/forge/live-cli-plan.yaml")
         .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
         .replace(
             "__CONSUMER_CHECKOUT__",
@@ -322,7 +322,7 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
     assert!(
         fs::write(
             &gh_responses,
-            include_str!("../test/resources/forge/gh-stub-responses.json")
+            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
         )
         .is_ok()
     );
@@ -332,7 +332,7 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
     let gh_delegate = bin_dir.join("gh-delegate");
     write_executable(
         &gh_delegate,
-        include_str!("../test/resources/forge/gh-stub.sh"),
+        include_str!("../tests/fixtures/forge/gh-stub.sh"),
     );
     write_executable(&bin_dir.join("gh"), GH_ENV_STUB_SH);
 
@@ -469,7 +469,7 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     assert!(
         fs::write(
             &gh_responses,
-            include_str!("../test/resources/forge/gh-stub-responses.json")
+            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
         )
         .is_ok()
     );
@@ -477,7 +477,7 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
     write_executable(
         &bin_dir.join("gh"),
-        include_str!("../test/resources/forge/gh-stub.sh"),
+        include_str!("../tests/fixtures/forge/gh-stub.sh"),
     );
     // Stub `nix` that records NIX_CONFIG and GITHUB_TOKEN and mutates flake.lock so git commit succeeds.
     write_executable(&bin_dir.join("nix"), NIX_STUB_SH);
@@ -485,7 +485,7 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     write_executable(&marshal_stub, GIT_MARSHAL_STUB_SH);
 
     let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../test/resources/auth/live-run-plan.yaml")
+    let plan_yaml = include_str!("../tests/fixtures/auth/live-run-plan.yaml")
         .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
         .replace("__CONSUMER_CHECKOUT__", &checkout.to_string_lossy());
     assert!(fs::write(&plan_path, plan_yaml).is_ok());
@@ -701,7 +701,7 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     assert!(
         fs::write(
             &user_cfg_path,
-            include_str!("../test/resources/auth/user-config.yaml")
+            include_str!("../tests/fixtures/auth/user-config.yaml")
         )
         .is_ok()
     );
@@ -826,14 +826,14 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     assert!(
         fs::write(
             &gh_responses,
-            include_str!("../test/resources/forge/gh-stub-responses.json")
+            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
         )
         .is_ok()
     );
     write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
     write_executable(
         &bin_dir.join("gh"),
-        include_str!("../test/resources/forge/gh-stub.sh"),
+        include_str!("../tests/fixtures/forge/gh-stub.sh"),
     );
 
     let (plain_plan_path, _) = setup_plan_and_snapshot(root);
@@ -891,7 +891,7 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     assert!(
         fs::write(
             &user_cfg_path,
-            include_str!("../test/resources/auth/unknown-key-config.yaml")
+            include_str!("../tests/fixtures/auth/unknown-key-config.yaml")
         )
         .is_ok()
     );

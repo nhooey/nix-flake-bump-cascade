@@ -214,7 +214,7 @@ mod tests {
     use super::*;
 
     fn shadowed_lock() -> Value {
-        let text = include_str!("../test/resources/lock-with-a-shadowed-input-name.json");
+        let text = include_str!("../tests/fixtures/lock-with-a-shadowed-input-name.json");
         serde_json::from_str(text).unwrap_or(Value::Null)
     }
 
