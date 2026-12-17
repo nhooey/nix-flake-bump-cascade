@@ -324,6 +324,27 @@ pub fn collect_compare_specs(
 // Snapshot collection
 // ---------------------------------------------------------------------------
 
+fn is_empty_repository_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("git repository is empty")
+}
+
+fn read_tip_optional(
+    api: &dyn ForgeApi,
+    repo: &str,
+    git_ref: &str,
+) -> Result<Option<String>, String> {
+    let endpoint = format!("repos/{repo}/commits/{}", encode_path(git_ref));
+    let json = match api.api_json(&[&endpoint]) {
+        Ok(json) => json,
+        Err(e) if is_empty_repository_error(&e) => return Ok(None),
+        Err(e) => return Err(format!("could not read tip of {repo} at {git_ref}: {e}")),
+    };
+    parse_commit_sha(&json)
+        .map(Some)
+        .map_err(|e| format!("could not read tip of {repo} at {git_ref}: {e}"))
+}
+
 fn read_tip(api: &dyn ForgeApi, repo: &str, git_ref: &str) -> Result<String, String> {
     let endpoint = format!("repos/{repo}/commits/{}", encode_path(git_ref));
     let json = api
@@ -394,7 +415,16 @@ pub fn take_snapshot_with(plan: &EffectivePlan, api: &dyn ForgeApi) -> Result<Va
     // 1. Read each repository's tip, tree, and flake.lock files.
     let mut repos_map = Map::new();
     for (repo, default_branch) in &repos {
-        let tip = read_tip(api, repo, default_branch)?;
+        let Some(tip) = read_tip_optional(api, repo, default_branch)? else {
+            repos_map.insert(
+                repo.clone(),
+                json!({
+                    "tip": "",
+                    "flakes": {},
+                }),
+            );
+            continue;
+        };
         let mut dirs: BTreeSet<String> = discover_lock_dirs(api, repo, &tip)?.into_iter().collect();
         for extra_dir in plan.extra_locks(repo) {
             dirs.insert(extra_dir);
@@ -544,5 +574,13 @@ mod tests {
         );
         assert!(parse_commit_sha(&json!({ "sha": "" })).is_err());
         assert!(parse_commit_sha(&json!({})).is_err());
+    }
+
+    #[test]
+    fn is_empty_repository_error_detects_github_409_message() {
+        assert!(is_empty_repository_error(
+            "gh: Git Repository is empty. (HTTP 409)"
+        ));
+        assert!(!is_empty_repository_error("gh: Not Found (HTTP 404)"));
     }
 }
