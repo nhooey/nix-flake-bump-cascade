@@ -44,19 +44,35 @@
         ];
       };
 
-      devShells.default = pkgs.mkShell {
-        name = "nix-flake-bump-cascade-dev";
-        packages = [
-          pkgs.cargo
-          pkgs.cargo-nextest
-          pkgs.clippy
-          pkgs.git
-          pkgs.jq
-          pkgs.nixfmt
-          pkgs.rustc
-          pkgs.rustfmt
-          config.treefmt.build.wrapper
-        ];
+      devShells = {
+        default = pkgs.mkShell {
+          name = "nix-flake-bump-cascade-dev";
+          packages = [
+            pkgs.cargo
+            pkgs.cargo-nextest
+            pkgs.clippy
+            pkgs.git
+            pkgs.jq
+            pkgs.nixfmt
+            pkgs.rustc
+            pkgs.rustfmt
+            config.treefmt.build.wrapper
+          ];
+        };
+
+        # Opt-in structural analysis shell kept separate from devShells.default
+        # so routine direnv activation stays lean.
+        analysis = pkgs.mkShell {
+          name = "nix-flake-bump-cascade-analysis";
+          packages = [
+            pkgs.ast-grep
+            pkgs.cargo
+            pkgs.cargo-machete
+            pkgs.cargo-modules
+            pkgs.nix-tree
+            pkgs.rustc
+          ];
+        };
       };
     };
 }
