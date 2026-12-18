@@ -1,0 +1,6 @@
+name: converge-test
+repositories:
+  octo/app:
+    checkout: ./app
+    default-branch: main
+ignore-paths: [skills-devshell]

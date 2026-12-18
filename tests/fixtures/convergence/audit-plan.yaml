@@ -1,0 +1,5 @@
+name: audit-test
+repositories:
+  octo/app:
+    checkout: ./app
+    default-branch: main

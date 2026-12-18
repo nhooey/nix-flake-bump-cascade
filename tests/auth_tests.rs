@@ -1,65 +1,42 @@
+mod common;
+#[path = "common/exec.rs"]
+mod exec;
+#[path = "common/git.rs"]
+mod git_fixture;
+#[path = "common/live_plan.rs"]
+mod live_plan;
+#[path = "common/template.rs"]
+mod template;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
-use nix_flake_bump_cascade::{cli, journal, plan_files, state_folder, steps};
+use nix_flake_bump_cascade::{journal, plan_files, state_folder, steps};
 use tempfile::TempDir;
 
 const SECRETSPEC_GITHUB_TOKEN_TOML: &str =
-    include_str!("../tests/fixtures/auth/secretspec-github-token.toml");
-const SECRETSPEC_TRAP_SH: &str = include_str!("../tests/fixtures/auth/secretspec-trap.sh");
-const SECRETSPEC_STUB_SH: &str = include_str!("../tests/fixtures/auth/secretspec-stub.sh");
-const GH_ENV_STUB_SH: &str = include_str!("../tests/fixtures/auth/gh-env-stub.sh");
-const NIX_STUB_SH: &str = include_str!("../tests/fixtures/auth/nix-stub.sh");
-const GIT_MARSHAL_STUB_SH: &str = include_str!("../tests/fixtures/auth/git-marshal-stub.sh");
-const LEAF_FLAKE_LOCK: &str = include_str!("../tests/fixtures/auth/leaf-flake.lock");
-const CONSUMER_FLAKE_LOCK: &str = include_str!("../tests/fixtures/auth/consumer-flake.lock");
-const AUTH_SNAPSHOT_JSON: &str = include_str!("../tests/fixtures/auth/snapshot.json");
-
-fn write_executable(path: &Path, content: &str) {
-    assert!(fs::write(path, content).is_ok());
-    let perms = fs::Permissions::from_mode(0o755);
-    assert!(fs::set_permissions(path, perms).is_ok());
-}
-
-fn run_git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .status();
-    assert!(
-        status.is_ok_and(|s| s.success()),
-        "git {args:?} failed in {}",
-        dir.display()
-    );
-}
+    include_str!("fixtures/auth/secretspec-github-token.toml");
+const SECRETSPEC_TRAP_SH: &str = include_str!("fixtures/auth/secretspec-trap.sh");
+const SECRETSPEC_STUB_SH: &str = include_str!("fixtures/auth/secretspec-stub.sh");
+const GH_ENV_STUB_SH: &str = include_str!("fixtures/auth/gh-env-stub.sh");
+const NIX_STUB_SH: &str = include_str!("fixtures/auth/nix-stub.sh");
+const GIT_MARSHAL_STUB_SH: &str = include_str!("fixtures/auth/git-marshal-stub.sh");
+const LEAF_FLAKE_LOCK: &str = include_str!("fixtures/auth/leaf-flake.lock");
+const EMPTY_USER_CONFIG_YAML: &str = include_str!("fixtures/auth/empty-user-config.yaml");
+const PLAN_TRUST_VIOLATION_SNIPPET: &str =
+    include_str!("fixtures/auth/plan-trust-violation-snippet.yaml");
 
 fn setup_plan_and_snapshot(root: &Path) -> (String, String) {
-    let leaf_checkout = root.join("checkouts/leaf");
-    let consumer_checkout = root.join("checkouts/consumer");
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-    assert!(fs::create_dir_all(&consumer_checkout).is_ok());
-
-    let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../tests/fixtures/forge/live-cli-plan.yaml")
-        .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
-        .replace(
-            "__CONSUMER_CHECKOUT__",
-            &consumer_checkout.to_string_lossy(),
-        );
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
-
-    assert!(fs::write(leaf_checkout.join("flake.lock"), LEAF_FLAKE_LOCK).is_ok());
-    assert!(fs::write(consumer_checkout.join("flake.lock"), CONSUMER_FLAKE_LOCK).is_ok());
+    let (plan_path, leaf_checkout, consumer_checkout) = live_plan::setup_live_cli_plan(root);
+    common::write_text(&leaf_checkout.join("flake.lock"), LEAF_FLAKE_LOCK);
+    common::write_text(
+        &consumer_checkout.join("flake.lock"),
+        git_fixture::CONSUMER_FLAKE_LOCK,
+    );
 
     let snapshot_path = root.join("snapshot.json");
-    assert!(fs::write(&snapshot_path, AUTH_SNAPSHOT_JSON).is_ok());
+    common::write_text(&snapshot_path, git_fixture::AUTH_SNAPSHOT_JSON);
 
     (
         plan_path.to_string_lossy().into_owned(),
@@ -69,19 +46,17 @@ fn setup_plan_and_snapshot(root: &Path) -> (String, String) {
 
 #[test]
 fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
     let (plan_path, snapshot_path) = setup_plan_and_snapshot(root);
 
-    // Place a valid secretspec.toml AND a trap secretspec binary on PATH.
-    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
+    common::write_text(&root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML);
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
     let trap_log = root.join("secretspec-trap.log");
-    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_TRAP_SH);
+    exec::write_executable(&bin_dir.join("secretspec"), SECRETSPEC_TRAP_SH);
 
     let state_dir = root.join("state").to_string_lossy().into_owned();
     let empty_env = BTreeMap::from([("XDG_STATE_HOME".to_owned(), state_dir.clone())]);
@@ -99,7 +74,7 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
         plan_files::load_plan(&root.to_string_lossy(), &root.to_string_lossy(), &plan_path);
     assert!(loaded_plan.is_ok());
     let snap_val: serde_json::Value =
-        serde_json::from_str(AUTH_SNAPSHOT_JSON).unwrap_or(serde_json::Value::Null);
+        serde_json::from_str(git_fixture::AUTH_SNAPSHOT_JSON).unwrap_or(serde_json::Value::Null);
     if let Ok(eff) = loaded_plan {
         let deriv = steps::derive_steps(&eff, &snap_val);
         let sroot = state_folder::state_root(&empty_env);
@@ -113,186 +88,75 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
         );
     }
 
+    let cases: &[(&[&str], i32, bool)] = &[
+        (&["plan", "--show-defaults"], 0, false),
+        (&["config", "print-default"], 0, false),
+        (&["config", "check"], 0, false),
+        (&["config", "show"], 0, false),
+        (&["plan", "--plan", &plan_path, "--show-config"], 0, false),
+        (
+            &["plan", "--plan", &plan_path, "--snapshot", &snapshot_path],
+            0,
+            false,
+        ),
+        (
+            &["status", "--plan", &plan_path, "--snapshot", &snapshot_path],
+            0,
+            false,
+        ),
+        (
+            &[
+                "skip",
+                "octo/consumer~1",
+                "--plan",
+                &plan_path,
+                "--reason",
+                "offline test",
+            ],
+            0,
+            false,
+        ),
+        (
+            &["retry", "octo/consumer~1", "--plan", &plan_path],
+            0,
+            false,
+        ),
+        (
+            &["verify", "--plan", &plan_path, "--snapshot", &snapshot_path],
+            1,
+            true,
+        ),
+        (
+            &[
+                "run",
+                "--plan",
+                &plan_path,
+                "--snapshot",
+                &snapshot_path,
+                "--dry-run",
+            ],
+            0,
+            true,
+        ),
+        (&["audit", "--plan", &plan_path], 0, false),
+    ];
+
     for env in [&empty_env, &trap_env] {
-        // plan --show-defaults
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "plan".to_owned(),
-                "--show-defaults".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // config print-default
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "config".to_owned(),
-                "print-default".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // config check
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "config".to_owned(),
-                "check".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // config show
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "config".to_owned(),
-                "show".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // plan --show-config
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "plan".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--show-config".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // plan --snapshot
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "plan".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--snapshot".to_owned(),
-                snapshot_path.clone(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // status
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "status".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--snapshot".to_owned(),
-                snapshot_path.clone(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // skip
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "skip".to_owned(),
-                "octo/consumer~1".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--reason".to_owned(),
-                "offline test".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // retry
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "retry".to_owned(),
-                "octo/consumer~1".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-
-        // verify --snapshot (exits 1 because consumer is behind, never calls secretspec)
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "verify".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--snapshot".to_owned(),
-                snapshot_path.clone(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 1, "stderr: {}", out.stderr);
-        assert!(out.stderr.is_empty());
-
-        // run --snapshot --dry-run
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "run".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-                "--snapshot".to_owned(),
-                snapshot_path.clone(),
-                "--dry-run".to_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
-        assert!(out.stderr.is_empty());
-
-        // audit
-        let out = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "audit".to_owned(),
-                "--plan".to_owned(),
-                plan_path.clone(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
-            env,
-        );
-        assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+        for &(args, expected_code, assert_empty_stderr) in cases {
+            let out = common::run_cli(args, root, root, env);
+            assert_eq!(
+                out.exit_code, expected_code,
+                "args: {args:?}, stderr: {}",
+                out.stderr
+            );
+            if assert_empty_stderr {
+                assert!(
+                    out.stderr.is_empty(),
+                    "args: {args:?}, stderr: {}",
+                    out.stderr
+                );
+            }
+        }
     }
 
     assert!(
@@ -303,15 +167,14 @@ fn offline_subcommands_never_invoke_secretspec_and_succeed_with_empty_env() {
 
 #[test]
 fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
     let (plan_path, _) = setup_plan_and_snapshot(root);
 
     let secret_token = "ghp_secret_plan_token_98765";
-    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
+    common::write_text(&root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML);
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
@@ -319,32 +182,18 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
     let gh_env_log = root.join("gh-env.log");
     let gh_log = root.join("gh-calls.log");
     let gh_responses = root.join("gh-stub-responses.json");
-    assert!(
-        fs::write(
-            &gh_responses,
-            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
-        )
-        .is_ok()
+    common::write_text(
+        &gh_responses,
+        include_str!("fixtures/forge/gh-stub-responses.json"),
     );
 
-    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
-
+    exec::write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
     let gh_delegate = bin_dir.join("gh-delegate");
-    write_executable(
-        &gh_delegate,
-        include_str!("../tests/fixtures/forge/gh-stub.sh"),
-    );
-    write_executable(&bin_dir.join("gh"), GH_ENV_STUB_SH);
+    exec::write_executable(&gh_delegate, include_str!("fixtures/forge/gh-stub.sh"));
+    exec::write_executable(&bin_dir.join("gh"), GH_ENV_STUB_SH);
 
     let env = BTreeMap::from([
-        (
-            "PATH".to_owned(),
-            format!(
-                "{}:{}",
-                bin_dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        ),
+        ("PATH".to_owned(), exec::prepend_path(&bin_dir)),
         (
             "SECRETSPEC_STUB_LOG".to_owned(),
             ss_log.to_string_lossy().into_owned(),
@@ -368,17 +217,7 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
         ),
     ]);
 
-    let plan_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_path.clone(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    let plan_out = common::run_cli(&["plan", "--plan", &plan_path], root, root, &env);
     assert_eq!(plan_out.exit_code, 0, "stderr: {}", plan_out.stderr);
     assert!(plan_out.stdout.contains("octo/consumer~1"));
     assert!(
@@ -399,22 +238,15 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
     let gh_env = fs::read_to_string(&gh_env_log).unwrap_or_default();
     assert!(gh_env.contains(&format!("GITHUB_TOKEN={secret_token}")));
 
-    // verify with --quiet and SECRETSPEC_REASON override
     let mut quiet_env = env;
     quiet_env.insert(
         "SECRETSPEC_REASON".to_owned(),
         "custom verify audit".to_owned(),
     );
-    let verify_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--quiet".to_owned(),
-            "verify".to_owned(),
-            "--plan".to_owned(),
-            plan_path,
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let verify_out = common::run_cli(
+        &["--quiet", "verify", "--plan", &plan_path],
+        root,
+        root,
         &quiet_env,
     );
     assert_eq!(verify_out.exit_code, 1);
@@ -430,8 +262,7 @@ fn live_plan_and_verify_resolve_token_via_secretspec_and_inject_into_gh() {
 
 #[test]
 fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
@@ -439,24 +270,11 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     let bare = root.join("origin/consumer.git");
     let checkout = root.join("checkouts/consumer");
     let leaf_checkout = root.join("checkouts/leaf");
-    assert!(fs::create_dir_all(&bare).is_ok());
-    assert!(fs::create_dir_all(&checkout).is_ok());
     assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&checkout, &["init", "-b", "main"]);
-    run_git(
-        &checkout,
-        &["remote", "add", "origin", &bare.to_string_lossy()],
-    );
-
-    assert!(fs::write(checkout.join("flake.lock"), CONSUMER_FLAKE_LOCK).is_ok());
-    run_git(&checkout, &["add", "flake.lock"]);
-    run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
-    run_git(&checkout, &["push", "-u", "origin", "main"]);
+    git_fixture::init_origin_and_checkout(&bare, &checkout, git_fixture::CONSUMER_FLAKE_LOCK);
 
     let secret_token = "ghp_run_cascade_token_42";
-    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
+    common::write_text(&root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML);
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
@@ -466,39 +284,34 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     let marshal_env_log = root.join("marshal-env.log");
     let gh_log = root.join("gh-calls.log");
     let gh_responses = root.join("gh-stub-responses.json");
-    assert!(
-        fs::write(
-            &gh_responses,
-            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
-        )
-        .is_ok()
+    common::write_text(
+        &gh_responses,
+        include_str!("fixtures/forge/gh-stub-responses.json"),
     );
 
-    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
-    write_executable(
+    exec::write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
+    exec::write_executable(
         &bin_dir.join("gh"),
-        include_str!("../tests/fixtures/forge/gh-stub.sh"),
+        include_str!("fixtures/forge/gh-stub.sh"),
     );
-    // Stub `nix` that records NIX_CONFIG and GITHUB_TOKEN and mutates flake.lock so git commit succeeds.
-    write_executable(&bin_dir.join("nix"), NIX_STUB_SH);
+    exec::write_executable(&bin_dir.join("nix"), NIX_STUB_SH);
     let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(&marshal_stub, GIT_MARSHAL_STUB_SH);
+    exec::write_executable(&marshal_stub, GIT_MARSHAL_STUB_SH);
 
     let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../tests/fixtures/auth/live-run-plan.yaml")
-        .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
-        .replace("__CONSUMER_CHECKOUT__", &checkout.to_string_lossy());
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
-
-    let env = BTreeMap::from([
-        (
-            "PATH".to_owned(),
-            format!(
-                "{}:{}",
-                bin_dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            include_str!("fixtures/auth/live-run-plan.yaml"),
+            &[
+                ("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy()),
+                ("__CONSUMER_CHECKOUT__", &checkout.to_string_lossy()),
+            ],
         ),
+    );
+
+    let mut env = BTreeMap::from([
+        ("PATH".to_owned(), exec::prepend_path(&bin_dir)),
         (
             "SECRETSPEC_STUB_LOG".to_owned(),
             ss_log.to_string_lossy().into_owned(),
@@ -536,27 +349,11 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
             "GH_STUB_RESPONSES".to_owned(),
             gh_responses.to_string_lossy().into_owned(),
         ),
-        ("GIT_AUTHOR_NAME".to_owned(), "Test".to_owned()),
-        ("GIT_AUTHOR_EMAIL".to_owned(), "test@example.com".to_owned()),
-        ("GIT_COMMITTER_NAME".to_owned(), "Test".to_owned()),
-        (
-            "GIT_COMMITTER_EMAIL".to_owned(),
-            "test@example.com".to_owned(),
-        ),
     ]);
+    git_fixture::insert_git_identity(&mut env);
+    let plan_str = plan_path.to_string_lossy().into_owned();
 
-    let run_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "run".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
-    // Exit 3 = PR opened, waiting on merge.
+    let run_out = common::run_cli(&["run", "--plan", &plan_str], root, root, &env);
     assert_eq!(
         run_out.exit_code, 3,
         "stdout: {}\nstderr: {}",
@@ -566,11 +363,9 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
     assert!(!run_out.stdout.contains(secret_token));
     assert!(!run_out.stderr.contains(secret_token));
 
-    // SecretSpec invoked exactly once for the entire run.
     let ss_calls = fs::read_to_string(&ss_log).unwrap_or_default();
     assert_eq!(ss_calls.lines().count(), 1, "ss_calls: {ss_calls}");
 
-    // `nix flake update` received merged NIX_CONFIG + GITHUB_TOKEN.
     let nix_env = fs::read_to_string(&nix_env_log).unwrap_or_default();
     assert!(
         nix_env.contains("experimental-features = nix-command flakes"),
@@ -585,14 +380,12 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
         "nix_env: {nix_env}"
     );
 
-    // Check command received merged NIX_CONFIG.
     let check_env = fs::read_to_string(&check_env_log).unwrap_or_default();
     assert!(
         check_env.contains(&format!("access-tokens = github.com={secret_token}")),
         "check_env: {check_env}"
     );
 
-    // `git-marshal sync` received GITHUB_TOKEN.
     let marshal_env = fs::read_to_string(&marshal_env_log).unwrap_or_default();
     assert!(
         marshal_env.contains(&format!("GITHUB_TOKEN={secret_token}")),
@@ -602,27 +395,15 @@ fn run_resolves_token_once_and_injects_github_token_and_nix_config() {
 
 #[test]
 fn missing_secretspec_binary_fails_cleanly_when_manifest_exists() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
     let (plan_path, _) = setup_plan_and_snapshot(root);
-
-    assert!(fs::write(root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML).is_ok());
+    common::write_text(&root.join("secretspec.toml"), SECRETSPEC_GITHUB_TOKEN_TOML);
 
     let env = BTreeMap::from([("PATH".to_owned(), String::new())]);
-    let out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_path,
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    let out = common::run_cli(&["plan", "--plan", &plan_path], root, root, &env);
     assert_eq!(out.exit_code, 1);
     assert!(
         out.stderr.contains("`secretspec` was not found on PATH"),
@@ -633,8 +414,7 @@ fn missing_secretspec_binary_fails_cleanly_when_manifest_exists() {
 
 #[test]
 fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
@@ -644,25 +424,15 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     assert!(fs::create_dir_all(&home).is_ok());
     assert!(fs::create_dir_all(&app_config_dir).is_ok());
 
-    let home_str = home.to_string_lossy().into_owned();
-    let root_str = root.to_string_lossy().into_owned();
     let user_cfg_path = app_config_dir.join("config.yaml");
+    let user_cfg_str = user_cfg_path.to_string_lossy().into_owned();
     let base_env = BTreeMap::from([(
         "XDG_CONFIG_HOME".to_owned(),
         xdg_config.to_string_lossy().into_owned(),
     )]);
 
     // 1. config print-default prints shipped defaults verbatim.
-    let defaults_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "print-default".to_owned(),
-        ],
-        &root_str,
-        &home_str,
-        &base_env,
-    );
+    let defaults_out = common::run_cli(&["config", "print-default"], root, &home, &base_env);
     assert_eq!(defaults_out.exit_code, 0, "stderr: {}", defaults_out.stderr);
     assert_eq!(
         defaults_out.stdout,
@@ -670,102 +440,53 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
     );
 
     // 2. Empty / comment-only user config.yaml yields valid defaults.
-    assert!(fs::write(&user_cfg_path, "# sparse user config\n\n").is_ok());
-    let empty_user_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "show".to_owned(),
-        ],
-        &root_str,
-        &home_str,
-        &base_env,
-    );
+    common::write_text(&user_cfg_path, EMPTY_USER_CONFIG_YAML);
+    let empty_user_out = common::run_cli(&["config", "show"], root, &home, &base_env);
     assert_eq!(
         empty_user_out.exit_code, 0,
         "stderr: {}",
         empty_user_out.stderr
     );
-    assert!(
-        empty_user_out.stdout.contains("file: null"),
-        "stdout:\n{}",
-        empty_user_out.stdout
-    );
-    assert!(
-        empty_user_out.stdout.contains("standard: default"),
-        "stdout:\n{}",
-        empty_user_out.stdout
-    );
+    assert!(empty_user_out.stdout.contains("file: null"));
+    assert!(empty_user_out.stdout.contains("standard: default"));
 
     // 3. Sparse user YAML overrides file and standard profile; secret stays default.
-    assert!(
-        fs::write(
-            &user_cfg_path,
-            include_str!("../tests/fixtures/auth/user-config.yaml")
-        )
-        .is_ok()
+    common::write_text(
+        &user_cfg_path,
+        include_str!("fixtures/auth/user-config.yaml"),
     );
-    let check_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "check".to_owned(),
-            "--config".to_owned(),
-            user_cfg_path.to_string_lossy().into_owned(),
-        ],
-        &root_str,
-        &home_str,
+    let check_out = common::run_cli(
+        &["config", "check", "--config", &user_cfg_str],
+        root,
+        &home,
         &base_env,
     );
     assert_eq!(check_out.exit_code, 0, "stderr: {}", check_out.stderr);
 
-    let user_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "show".to_owned(),
-            "--config".to_owned(),
-            user_cfg_path.to_string_lossy().into_owned(),
-        ],
-        &root_str,
-        &home_str,
+    let user_out = common::run_cli(
+        &["config", "show", "--config", &user_cfg_str],
+        root,
+        &home,
         &base_env,
     );
     assert_eq!(user_out.exit_code, 0, "stderr: {}", user_out.stderr);
-    assert!(
-        user_out.stdout.contains("file: ~/user.toml"),
-        "stdout:\n{}",
-        user_out.stdout
-    );
-    assert!(
-        user_out.stdout.contains("standard: user-prof"),
-        "stdout:\n{}",
-        user_out.stdout
-    );
-    assert!(
-        user_out.stdout.contains("secret: GITHUB_TOKEN"),
-        "stdout:\n{}",
-        user_out.stdout
-    );
+    assert!(user_out.stdout.contains("file: ~/user.toml"));
+    assert!(user_out.stdout.contains("standard: user-prof"));
+    assert!(user_out.stdout.contains("secret: GITHUB_TOKEN"));
 
     // 4. Plan trust-boundary rejects `plugins.secretspec.file` and `capabilities.*` in plan YAML.
     let (plan_path, _) = setup_plan_and_snapshot(root);
     let bad_plan_path = root.join("plan-trust-violation.yaml");
     let bad_plan_yaml = format!(
-        "{}\nplugins:\n  secretspec:\n    file: ~/plan-ss.toml\n",
+        "{}\n{PLAN_TRUST_VIOLATION_SNIPPET}",
         fs::read_to_string(&plan_path).unwrap_or_default()
     );
-    assert!(fs::write(&bad_plan_path, bad_plan_yaml).is_ok());
-    let trust_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "check".to_owned(),
-            "--plan".to_owned(),
-            bad_plan_path.to_string_lossy().into_owned(),
-        ],
-        &root_str,
-        &home_str,
+    common::write_text(&bad_plan_path, &bad_plan_yaml);
+    let bad_plan_str = bad_plan_path.to_string_lossy().into_owned();
+    let trust_out = common::run_cli(
+        &["config", "check", "--plan", &bad_plan_str],
+        root,
+        &home,
         &base_env,
     );
     assert_eq!(trust_out.exit_code, 2, "stdout: {}", trust_out.stdout);
@@ -775,8 +496,7 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         trust_out.stderr
     );
 
-    // 5. Env (`NIX_FLAKE_BUMP_CASCADE__*`) overrides user YAML; CLI `--set` overrides Env;
-    //    `GIT_MARSHAL_*` env vars are ignored.
+    // 5. Env overrides user YAML; CLI `--set` overrides Env; `GIT_MARSHAL_*` env vars are ignored.
     let mut env_with_override = base_env.clone();
     env_with_override.insert(
         "NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD".to_owned(),
@@ -786,67 +506,42 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         "GIT_MARSHAL_AUTH_SECRETSPEC_SECRET".to_owned(),
         "IGNORED_CROSS_TOOL_SECRET".to_owned(),
     );
-
-    let layered_out = cli::run_with_context(
+    let layered_out = common::run_cli(
         &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--set".to_owned(),
-            "plugins.secretspec.secret=CLI_TOKEN".to_owned(),
-            "config".to_owned(),
-            "show".to_owned(),
+            "--set",
+            "plugins.secretspec.secret=CLI_TOKEN",
+            "config",
+            "show",
         ],
-        &root_str,
-        &home_str,
+        root,
+        &home,
         &env_with_override,
     );
     assert_eq!(layered_out.exit_code, 0, "stderr: {}", layered_out.stderr);
-    assert!(
-        layered_out.stdout.contains("standard: env-prof"),
-        "stdout:\n{}",
-        layered_out.stdout
-    );
-    assert!(
-        layered_out.stdout.contains("secret: CLI_TOKEN"),
-        "stdout:\n{}",
-        layered_out.stdout
-    );
-    assert!(
-        !layered_out.stdout.contains("IGNORED_CROSS_TOOL_SECRET"),
-        "stdout:\n{}",
-        layered_out.stdout
-    );
+    assert!(layered_out.stdout.contains("standard: env-prof"));
+    assert!(layered_out.stdout.contains("secret: CLI_TOKEN"));
+    assert!(!layered_out.stdout.contains("IGNORED_CROSS_TOOL_SECRET"));
 
-    // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml, rejects inherited
-    //    `GH_TOKEN=credentinel-placeholder`, and strips `GH_TOKEN` when injecting `GITHUB_TOKEN`.
+    // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml.
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
     let ss_log = root.join("secretspec-xdg.log");
     let gh_log = root.join("gh-xdg.log");
     let gh_responses = root.join("gh-stub-responses.json");
-    assert!(
-        fs::write(
-            &gh_responses,
-            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
-        )
-        .is_ok()
+    common::write_text(
+        &gh_responses,
+        include_str!("fixtures/forge/gh-stub-responses.json"),
     );
-    write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
-    write_executable(
+    exec::write_executable(&bin_dir.join("secretspec"), SECRETSPEC_STUB_SH);
+    exec::write_executable(
         &bin_dir.join("gh"),
-        include_str!("../tests/fixtures/forge/gh-stub.sh"),
+        include_str!("fixtures/forge/gh-stub.sh"),
     );
 
     let (plain_plan_path, _) = setup_plan_and_snapshot(root);
-    let expected_user_file = format!("{home_str}/user.toml");
+    let expected_user_file = format!("{}/user.toml", home.display());
     let mut live_env = base_env.clone();
-    live_env.insert(
-        "PATH".to_owned(),
-        format!(
-            "{}:{}",
-            bin_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        ),
-    );
+    live_env.insert("PATH".to_owned(), exec::prepend_path(&bin_dir));
     live_env.insert("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned());
     live_env.insert(
         "SECRETSPEC_STUB_LOG".to_owned(),
@@ -865,15 +560,10 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         gh_responses.to_string_lossy().into_owned(),
     );
 
-    let live_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plain_plan_path,
-        ],
-        &root_str,
-        &home_str,
+    let live_out = common::run_cli(
+        &["plan", "--plan", &plain_plan_path],
+        root,
+        &home,
         &live_env,
     );
     assert_eq!(live_out.exit_code, 0, "stderr: {}", live_out.stderr);
@@ -887,24 +577,12 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         "ss_calls: {ss_calls}"
     );
 
-    // 7. Unknown key in XDG user config.yaml fails `config check` and `config show` with exit 2.
-    assert!(
-        fs::write(
-            &user_cfg_path,
-            include_str!("../tests/fixtures/auth/unknown-key-config.yaml")
-        )
-        .is_ok()
+    // 7. Unknown key in XDG user config.yaml fails `config check` with exit 2.
+    common::write_text(
+        &user_cfg_path,
+        include_str!("fixtures/auth/unknown-key-config.yaml"),
     );
-    let bad_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "config".to_owned(),
-            "check".to_owned(),
-        ],
-        &root_str,
-        &home_str,
-        &base_env,
-    );
+    let bad_out = common::run_cli(&["config", "check"], root, &home, &base_env);
     assert_eq!(bad_out.exit_code, 2, "stdout: {}", bad_out.stdout);
     assert!(
         bad_out.stderr.contains("profil"),

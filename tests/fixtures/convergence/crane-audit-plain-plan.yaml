@@ -1,0 +1,5 @@
+name: crane-audit
+repositories:
+  octo/rust-app:
+    checkout: ./rust-app
+    default-branch: main

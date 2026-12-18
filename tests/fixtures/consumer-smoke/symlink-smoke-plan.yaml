@@ -1,0 +1,8 @@
+name: symlink-smoke
+repositories:
+  octo/lib:
+    checkout: __LIB_CHECKOUT__
+    default-branch: main
+  octo/consumer-a:
+    checkout: __CONSUMER_A_CHECKOUT__
+    default-branch: main

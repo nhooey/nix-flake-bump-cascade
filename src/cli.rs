@@ -414,6 +414,121 @@ fn resolve_online_env<W: Write>(
     }
 }
 
+struct CliContext<'a> {
+    cwd: &'a str,
+    home: &'a str,
+    env: &'a BTreeMap<String, String>,
+    sets: &'a [String],
+    quiet: bool,
+}
+
+fn cli_err(exit_code: i32, message: impl Into<String>) -> CliOutput {
+    CliOutput {
+        exit_code,
+        stdout: String::new(),
+        stderr: message.into(),
+    }
+}
+
+fn load_plan_or_err(
+    ctx: &CliContext<'_>,
+    plan_file: &str,
+) -> Result<(plan::EffectivePlan, AuthConfig), CliOutput> {
+    plan_files::load_plan_with_auth(ctx.cwd, ctx.home, ctx.env, None, ctx.sets, plan_file)
+        .map_err(|errs| cli_err(2, format!("{}\n", errs.join("\n"))))
+}
+
+struct CascadeInputsRequest<'a> {
+    subcommand: &'a str,
+    snapshot: Option<&'a str>,
+    force_online: bool,
+    pin_from: Option<&'a str>,
+    pin_specs: &'a [String],
+}
+
+struct LoadedCascadeInputs {
+    online_env: BTreeMap<String, String>,
+    snapshot: Value,
+    pin_map: PinMap,
+}
+
+fn load_cascade_inputs<W: Write>(
+    ctx: &CliContext<'_>,
+    effective: &plan::EffectivePlan,
+    auth_config: &AuthConfig,
+    req: &CascadeInputsRequest<'_>,
+    notice_sink: &mut W,
+) -> Result<LoadedCascadeInputs, CliOutput> {
+    let reason = format!(
+        "nix-flake-bump-cascade {} {}",
+        req.subcommand,
+        effective.name()
+    );
+    let online_env = if req.snapshot.is_none() || req.force_online {
+        resolve_online_env(
+            ctx.cwd,
+            ctx.home,
+            ctx.env,
+            auth_config,
+            ctx.quiet,
+            &reason,
+            notice_sink,
+        )?
+    } else {
+        ctx.env.clone()
+    };
+    let snapshot = load_or_fetch_snapshot(ctx.cwd, ctx.home, &online_env, effective, req.snapshot)
+        .map_err(SnapshotError::into_output)?;
+    let pin_map = load_pins_or_err(ctx, req.pin_from, req.pin_specs)?;
+    Ok(LoadedCascadeInputs {
+        online_env,
+        snapshot,
+        pin_map,
+    })
+}
+
+fn load_pins_or_err(
+    ctx: &CliContext<'_>,
+    pin_from: Option<&str>,
+    pin_specs: &[String],
+) -> Result<PinMap, CliOutput> {
+    load_pin_map(ctx.cwd, ctx.home, pin_from, pin_specs)
+        .map_err(|err| cli_err(2, format!("{err}\n")))
+}
+
+fn derive_checked_steps(
+    effective: &plan::EffectivePlan,
+    snap: &Value,
+    pin_map: &PinMap,
+    lane: steps::CascadeLane,
+) -> Result<steps::Derivation, CliOutput> {
+    let probs = steps::snapshot_problems(snap);
+    if !probs.is_empty() {
+        return Err(cli_err(1, format!("{}\n", probs.join("\n"))));
+    }
+    let derivation = steps::derive_steps_with_options(effective, snap, pin_map, lane);
+    if !derivation.errors.is_empty() {
+        return Err(cli_err(1, format!("{}\n", derivation.errors.join("\n"))));
+    }
+    if !derivation.cycles.is_empty() {
+        return Err(cli_err(1, steps::show_cycles(&derivation.cycles)));
+    }
+    Ok(derivation)
+}
+
+fn load_and_derive_steps<W: Write>(
+    ctx: &CliContext<'_>,
+    effective: &plan::EffectivePlan,
+    auth_config: &AuthConfig,
+    req: &CascadeInputsRequest<'_>,
+    lane: steps::CascadeLane,
+    notice_sink: &mut W,
+) -> Result<(BTreeMap<String, String>, steps::Derivation), CliOutput> {
+    let inputs = load_cascade_inputs(ctx, effective, auth_config, req, notice_sink)?;
+    let derivation = derive_checked_steps(effective, &inputs.snapshot, &inputs.pin_map, lane)?;
+    Ok((inputs.online_env, derivation))
+}
+
 fn load_or_fetch_snapshot(
     cwd: &str,
     home: &str,
@@ -503,6 +618,13 @@ fn run_with_notice_sink<W: Write>(
     };
 
     let global = cli.global;
+    let ctx = CliContext {
+        cwd,
+        home,
+        env,
+        sets: &global.set,
+        quiet: global.quiet,
+    };
     let state_root = state_folder::state_root(env);
     let marshal_bin = env
         .get("GIT_MARSHAL_BIN")
@@ -543,22 +665,9 @@ fn run_with_notice_sink<W: Write>(
                             .to_owned(),
                 };
             }
-            let (effective, auth_config) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_path,
-            ) {
+            let (effective, auth_config) = match load_plan_or_err(&ctx, &plan_path) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
             if show_config {
                 return CliOutput {
@@ -567,73 +676,26 @@ fn run_with_notice_sink<W: Write>(
                     stderr: String::new(),
                 };
             }
-            let online_env = if snapshot.is_none() {
-                let reason = format!("nix-flake-bump-cascade plan {}", effective.name());
-                match resolve_online_env(
-                    cwd,
-                    home,
-                    env,
-                    &auth_config,
-                    global.quiet,
-                    &reason,
-                    notice_sink,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(out) => return out,
-                }
-            } else {
-                env.clone()
-            };
-            let snap = match load_or_fetch_snapshot(
-                cwd,
-                home,
-                &online_env,
+            let (_, derivation) = match load_and_derive_steps(
+                &ctx,
                 &effective,
-                snapshot.as_deref(),
+                &auth_config,
+                &CascadeInputsRequest {
+                    subcommand: "plan",
+                    snapshot: snapshot.as_deref(),
+                    force_online: false,
+                    pin_from: pin_from.as_deref(),
+                    pin_specs: &pin_specs,
+                },
+                lane,
+                notice_sink,
             ) {
-                Ok(v) => v,
-                Err(err) => return err.into_output(),
+                Ok(pair) => pair,
+                Err(out) => return out,
             };
-            let probs = steps::snapshot_problems(&snap);
-            if !probs.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", probs.join("\n")),
-                };
-            }
-            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
-                Ok(m) => m,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
-            };
-            let derivation = steps::derive_steps_with_options(&effective, &snap, &pin_map, lane);
-            if !derivation.errors.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", derivation.errors.join("\n")),
-                };
-            }
-            if !derivation.cycles.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: steps::show_cycles(&derivation.cycles),
-                };
-            }
             let branch_errs = check_step_branches_formatted(&effective, &derivation);
             if !branch_errs.is_empty() {
-                return CliOutput {
-                    exit_code: 2,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", branch_errs.join("\n")),
-                };
+                return cli_err(2, format!("{}\n", branch_errs.join("\n")));
             }
             let out = if as_json {
                 format!(
@@ -659,72 +721,39 @@ fn run_with_notice_sink<W: Write>(
             pins: pin_specs,
             lane,
         } => {
-            let (effective, auth_config) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
-            ) {
+            let (effective, auth_config) = match load_plan_or_err(&ctx, &plan_file) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
-            let online_env = if snapshot.is_none() || !dry_run {
-                let reason = format!("nix-flake-bump-cascade run {}", effective.name());
-                match resolve_online_env(
-                    cwd,
-                    home,
-                    env,
-                    &auth_config,
-                    global.quiet,
-                    &reason,
-                    notice_sink,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(out) => return out,
-                }
-            } else {
-                env.clone()
-            };
-            let snap = match load_or_fetch_snapshot(
-                cwd,
-                home,
-                &online_env,
+            let inputs = match load_cascade_inputs(
+                &ctx,
                 &effective,
-                snapshot.as_deref(),
+                &auth_config,
+                &CascadeInputsRequest {
+                    subcommand: "run",
+                    snapshot: snapshot.as_deref(),
+                    force_online: !dry_run,
+                    pin_from: pin_from.as_deref(),
+                    pin_specs: &pin_specs,
+                },
+                notice_sink,
             ) {
-                Ok(v) => v,
-                Err(err) => return err.into_output(),
+                Ok(loaded) => loaded,
+                Err(out) => return out,
             };
-            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
-                Ok(m) => m,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
-            };
-            let outcome = orchestrator::run_cascade_with_lane(
+            let request = orchestrator::RunRequest::new(
                 &effective,
                 &plan_file,
-                &snap,
-                &pin_map,
-                lane,
+                &inputs.snapshot,
                 &state_root,
-                merge,
-                dry_run,
                 marshal_bin,
-                &online_env,
-            );
+            )
+            .with_pins(&inputs.pin_map)
+            .with_lane(lane)
+            .with_merge(merge)
+            .with_dry_run(dry_run)
+            .with_child_env(&inputs.online_env);
+            let outcome = orchestrator::run_cascade(&request);
             CliOutput {
                 exit_code: outcome.exit_code,
                 stdout: outcome.stdout,
@@ -736,51 +765,22 @@ fn run_with_notice_sink<W: Write>(
             snapshot,
             json: as_json,
         } => {
-            let (effective, _) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
-            ) {
+            let (effective, _) = match load_plan_or_err(&ctx, &plan_file) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
             let snap = match read_snapshot(cwd, home, &snapshot) {
                 Ok(v) => v,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return cli_err(2, format!("{err}\n")),
             };
             let derivation = steps::derive_steps(&effective, &snap);
             if !derivation.errors.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", derivation.errors.join("\n")),
-                };
+                return cli_err(1, format!("{}\n", derivation.errors.join("\n")));
             }
             let files = state_folder::run_files(&state_root, effective.name());
             let read = match journal::read_events(&files.journal) {
                 Ok(r) => r,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return cli_err(1, format!("{err}\n")),
             };
             let live = state_folder::live_run(&files);
             let live_id = live.as_ref().and_then(|d| {
@@ -792,13 +792,7 @@ fn run_with_notice_sink<W: Write>(
             let fsteps = orchestrator::fold_steps(&derivation);
             let states = match step_states::step_states(&fsteps, &read.events, live_id.as_ref()) {
                 Ok(s) => s,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 1,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(err) => return cli_err(1, format!("{err}\n")),
             };
             let out = if as_json {
                 format!(
@@ -823,22 +817,9 @@ fn run_with_notice_sink<W: Write>(
             plan: plan_file,
             reason,
         } => {
-            let (effective, _) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
-            ) {
+            let (effective, _) = match load_plan_or_err(&ctx, &plan_file) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
             let files = state_folder::run_files(&state_root, effective.name());
             mutate_step_journal(
@@ -859,22 +840,9 @@ fn run_with_notice_sink<W: Write>(
             step,
             plan: plan_file,
         } => {
-            let (effective, _) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
-            ) {
+            let (effective, _) = match load_plan_or_err(&ctx, &plan_file) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
             let files = state_folder::run_files(&state_root, effective.name());
             mutate_step_journal(
@@ -899,83 +867,27 @@ fn run_with_notice_sink<W: Write>(
             check_follows,
             lane,
         } => {
-            let (effective, auth_config) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
+            let (effective, auth_config) = match load_plan_or_err(&ctx, &plan_file) {
+                Ok(pair) => pair,
+                Err(out) => return out,
+            };
+            let (online_env, derivation) = match load_and_derive_steps(
+                &ctx,
+                &effective,
+                &auth_config,
+                &CascadeInputsRequest {
+                    subcommand: "verify",
+                    snapshot: snapshot.as_deref(),
+                    force_online: false,
+                    pin_from: pin_from.as_deref(),
+                    pin_specs: &pin_specs,
+                },
+                lane,
+                notice_sink,
             ) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
-            let online_env = if snapshot.is_none() {
-                let reason = format!("nix-flake-bump-cascade verify {}", effective.name());
-                match resolve_online_env(
-                    cwd,
-                    home,
-                    env,
-                    &auth_config,
-                    global.quiet,
-                    &reason,
-                    notice_sink,
-                ) {
-                    Ok(resolved) => resolved,
-                    Err(out) => return out,
-                }
-            } else {
-                env.clone()
-            };
-            let snap = match load_or_fetch_snapshot(
-                cwd,
-                home,
-                &online_env,
-                &effective,
-                snapshot.as_deref(),
-            ) {
-                Ok(v) => v,
-                Err(err) => return err.into_output(),
-            };
-            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
-                Ok(m) => m,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
-            };
-            let probs = steps::snapshot_problems(&snap);
-            if !probs.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", probs.join("\n")),
-                };
-            }
-            let derivation = steps::derive_steps_with_options(&effective, &snap, &pin_map, lane);
-            if !derivation.errors.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: format!("{}\n", derivation.errors.join("\n")),
-                };
-            }
-            if !derivation.cycles.is_empty() {
-                return CliOutput {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: steps::show_cycles(&derivation.cycles),
-                };
-            }
             if check_follows
                 && let Err(follows_errs) =
                     consumers::check_manifest_follows_metadata(&effective, "nix", &online_env)
@@ -1080,22 +992,9 @@ fn run_with_notice_sink<W: Write>(
                 };
             }
             let worktree_path = consumers::canonicalize_path(&worktree_path);
-            let (effective, _) = match plan_files::load_plan_with_auth(
-                cwd,
-                home,
-                env,
-                None,
-                &global.set,
-                &plan_file,
-            ) {
+            let (effective, _) = match load_plan_or_err(&ctx, &plan_file) {
                 Ok(pair) => pair,
-                Err(errs) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{}\n", errs.join("\n")),
-                    };
-                }
+                Err(out) => return out,
             };
             let entries = match consumers::load_manifest_locks(&effective) {
                 Ok(e) => e,
@@ -1183,15 +1082,9 @@ fn run_with_notice_sink<W: Write>(
                             .to_owned(),
                 };
             }
-            let pin_map = match load_pin_map(cwd, home, pin_from.as_deref(), &pin_specs) {
+            let pin_map = match load_pins_or_err(&ctx, pin_from.as_deref(), &pin_specs) {
                 Ok(m) => m,
-                Err(err) => {
-                    return CliOutput {
-                        exit_code: 2,
-                        stdout: String::new(),
-                        stderr: format!("{err}\n"),
-                    };
-                }
+                Err(out) => return out,
             };
             let mut allowlist = AuditAllowlist::default();
             for spec in &allow_inputs {
@@ -1208,17 +1101,10 @@ fn run_with_notice_sink<W: Write>(
             }
             let mut report = AuditReport::default();
             if let Some(ref pf) = plan_file {
-                let (effective, _) =
-                    match plan_files::load_plan_with_auth(cwd, home, env, None, &global.set, pf) {
-                        Ok(pair) => pair,
-                        Err(errs) => {
-                            return CliOutput {
-                                exit_code: 2,
-                                stdout: String::new(),
-                                stderr: format!("{}\n", errs.join("\n")),
-                            };
-                        }
-                    };
+                let (effective, _) = match load_plan_or_err(&ctx, pf) {
+                    Ok(pair) => pair,
+                    Err(out) => return out,
+                };
                 allowlist.extend(effective.audit_allow_inputs());
                 let manifest = effective.manifest();
                 let mut repos: Vec<(&String, &plan::RepoEntry)> = manifest.iter().collect();

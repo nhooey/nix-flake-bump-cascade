@@ -1,0 +1,15 @@
+name: placement-test
+worktrees:
+  repos-root: __REPOS_ROOT__
+  workspaces-root: __WORKSPACES_ROOT__
+repositories:
+  octo/leaf:
+    checkout: __LEAF_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main
+pull-request:
+  branch: cascade/{name}/{dirs}
+check:
+  default: "true"

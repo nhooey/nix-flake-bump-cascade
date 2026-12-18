@@ -1,20 +1,30 @@
 //! Integration tests for `verify-consumers` reverse-dependent smoke evaluation
 //! and the stale-`follows` stderr gate.
 
+mod common;
+#[path = "common/exec.rs"]
+mod exec;
+#[path = "common/json.rs"]
+mod json_fixture;
+#[path = "common/template.rs"]
+mod template;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use nix_flake_bump_cascade::cli;
+use nix_flake_bump_cascade::cli::CliOutput;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-fn write_executable(path: &Path, content: &str) {
-    assert!(fs::write(path, content).is_ok());
-    let perms = fs::Permissions::from_mode(0o755);
-    assert!(fs::set_permissions(path, perms).is_ok());
-}
+const SMOKE_PLAN_YAML: &str = include_str!("fixtures/consumer-smoke/smoke-plan.yaml");
+const SYMLINK_SMOKE_PLAN_YAML: &str =
+    include_str!("fixtures/consumer-smoke/symlink-smoke-plan.yaml");
+const NIX_FAST_BUILD_OK_SH: &str = include_str!("fixtures/consumer-smoke/nix-fast-build-ok.sh");
+const NIX_FAST_BUILD_FAIL_SH: &str = include_str!("fixtures/consumer-smoke/nix-fast-build-fail.sh");
+const NIX_FAST_BUILD_STALE_FOLLOWS_SH: &str =
+    include_str!("fixtures/consumer-smoke/nix-fast-build-stale-follows.sh");
+const NIX_STALE_FOLLOWS_SH: &str = include_str!("fixtures/consumer-smoke/nix-stale-follows.sh");
 
 fn lock_with_direct_inputs(inputs: &[(&str, &str, &str)]) -> Value {
     let mut root_inputs = serde_json::Map::new();
@@ -48,11 +58,11 @@ fn lock_with_direct_inputs(inputs: &[(&str, &str, &str)]) -> Value {
 
 struct SmokeFixture {
     _dir: TempDir,
-    root: std::path::PathBuf,
-    plan_path: std::path::PathBuf,
-    worktree_path: std::path::PathBuf,
-    bin_dir: std::path::PathBuf,
-    call_log: std::path::PathBuf,
+    root: PathBuf,
+    plan_path: PathBuf,
+    worktree_path: PathBuf,
+    bin_dir: PathBuf,
+    call_log: PathBuf,
 }
 
 fn setup_fixture() -> Option<SmokeFixture> {
@@ -76,49 +86,31 @@ fn setup_fixture() -> Option<SmokeFixture> {
         assert!(fs::create_dir_all(p).is_ok());
     }
 
-    let write_lock = |dir: &Path, val: &Value| {
-        let text = serde_json::to_string_pretty(val).unwrap_or_default();
-        assert!(fs::write(dir.join("flake.lock"), text).is_ok());
-    };
-    write_lock(
-        &lib_co,
-        &lock_with_direct_inputs(&[("nixpkgs", "NixOS", "nixpkgs")]),
-    );
-    write_lock(
-        &consumer_a_co,
-        &lock_with_direct_inputs(&[("lib", "octo", "lib")]),
-    );
-    write_lock(
-        &consumer_b_co,
-        &lock_with_direct_inputs(&[("lib-alias", "octo", "lib")]),
-    );
-    write_lock(
-        &unrelated_co,
-        &lock_with_direct_inputs(&[("nixpkgs", "NixOS", "nixpkgs")]),
-    );
+    for (dir_path, inputs) in [
+        (&lib_co, &[("nixpkgs", "NixOS", "nixpkgs")][..]),
+        (&consumer_a_co, &[("lib", "octo", "lib")][..]),
+        (&consumer_b_co, &[("lib-alias", "octo", "lib")][..]),
+        (&unrelated_co, &[("nixpkgs", "NixOS", "nixpkgs")][..]),
+    ] {
+        json_fixture::write_json(
+            &dir_path.join("flake.lock"),
+            &lock_with_direct_inputs(inputs),
+        );
+    }
 
-    let plan_yaml = format!(
-        "name: smoke-test\n\
-         repositories:\n\
-         \x20\x20octo/lib:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         \x20\x20octo/consumer-a:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         \x20\x20octo/consumer-b:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         \x20\x20octo/unrelated:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n",
-        lib_co.display(),
-        consumer_a_co.display(),
-        consumer_b_co.display(),
-        unrelated_co.display(),
-    );
     let plan_path = root.join("plan.yaml");
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            SMOKE_PLAN_YAML,
+            &[
+                ("__LIB_CHECKOUT__", &lib_co.to_string_lossy()),
+                ("__CONSUMER_A_CHECKOUT__", &consumer_a_co.to_string_lossy()),
+                ("__CONSUMER_B_CHECKOUT__", &consumer_b_co.to_string_lossy()),
+                ("__UNRELATED_CHECKOUT__", &unrelated_co.to_string_lossy()),
+            ],
+        ),
+    );
 
     let call_log = root.join("calls.log");
     Some(SmokeFixture {
@@ -131,60 +123,56 @@ fn setup_fixture() -> Option<SmokeFixture> {
     })
 }
 
-fn base_env(fixture: &SmokeFixture) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let existing_path = std::env::var("PATH").unwrap_or_default();
-    env.insert(
-        "PATH".to_owned(),
-        format!("{}:{existing_path}", fixture.bin_dir.display()),
-    );
-    env.insert(
-        "HOME".to_owned(),
-        fixture.root.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "XDG_CONFIG_HOME".to_owned(),
-        fixture
-            .root
-            .join("xdg-config")
-            .to_string_lossy()
-            .into_owned(),
-    );
-    env.insert(
-        "CALL_LOG".to_owned(),
-        fixture.call_log.to_string_lossy().into_owned(),
-    );
-    env
+fn build_smoke_env(root: &Path, bin_dir: &Path, call_log: &Path) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("PATH".to_owned(), exec::prepend_path(bin_dir)),
+        ("HOME".to_owned(), root.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            root.join("xdg-config").to_string_lossy().into_owned(),
+        ),
+        (
+            "CALL_LOG".to_owned(),
+            call_log.to_string_lossy().into_owned(),
+        ),
+    ])
+}
+
+fn run_verify_consumers(
+    root: &Path,
+    plan_path: &Path,
+    worktree_path: &Path,
+    env: &BTreeMap<String, String>,
+    extra: &[&str],
+) -> CliOutput {
+    let plan_str = plan_path.to_string_lossy().into_owned();
+    let wt_str = worktree_path.to_string_lossy().into_owned();
+    let mut args = vec![
+        "verify-consumers",
+        "--plan",
+        &plan_str,
+        "--target",
+        "octo/lib",
+        "--worktree",
+        &wt_str,
+    ];
+    args.extend_from_slice(extra);
+    common::run_cli(&args, root, root, env)
+}
+
+fn run_fixture_fast_build(script: &str, extra: &[&str]) -> Option<(SmokeFixture, CliOutput)> {
+    let fx = setup_fixture()?;
+    exec::write_executable(&fx.bin_dir.join("nix-fast-build"), script);
+    let env = build_smoke_env(&fx.root, &fx.bin_dir, &fx.call_log);
+    let out = run_verify_consumers(&fx.root, &fx.plan_path, &fx.worktree_path, &env, extra);
+    Some((fx, out))
 }
 
 #[test]
 fn verify_consumers_selects_direct_dependents_and_passes_bounded_args() {
-    let Some(fx) = setup_fixture() else {
+    let Some((fx, out)) = run_fixture_fast_build(NIX_FAST_BUILD_OK_SH, &["--json"]) else {
         return;
     };
-    write_executable(
-        &fx.bin_dir.join("nix-fast-build"),
-        "#!/bin/sh\nprintf '%s | %s\\n' \"$PWD\" \"$*\" >> \"$CALL_LOG\"\nexit 0\n",
-    );
-
-    let env = base_env(&fx);
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.worktree_path.to_string_lossy().into_owned(),
-        "--json".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
-        &env,
-    );
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
 
     let parsed: Result<Value, _> = serde_json::from_str(&out.stdout);
@@ -226,37 +214,19 @@ fn verify_consumers_selects_direct_dependents_and_passes_bounded_args() {
 
 #[test]
 fn verify_consumers_filters_by_consumer_flag_and_custom_caps() {
-    let Some(fx) = setup_fixture() else {
+    let Some((fx, out)) = run_fixture_fast_build(
+        NIX_FAST_BUILD_OK_SH,
+        &[
+            "--consumers",
+            "consumer-b",
+            "--eval-workers",
+            "2",
+            "--eval-max-memory-size",
+            "1024",
+        ],
+    ) else {
         return;
     };
-    write_executable(
-        &fx.bin_dir.join("nix-fast-build"),
-        "#!/bin/sh\nprintf '%s | %s\\n' \"$PWD\" \"$*\" >> \"$CALL_LOG\"\nexit 0\n",
-    );
-
-    let env = base_env(&fx);
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.worktree_path.to_string_lossy().into_owned(),
-        "--consumers".to_owned(),
-        "consumer-b".to_owned(),
-        "--eval-workers".to_owned(),
-        "2".to_owned(),
-        "--eval-max-memory-size".to_owned(),
-        "1024".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
-        &env,
-    );
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
     assert!(
         out.stdout
@@ -271,73 +241,23 @@ fn verify_consumers_filters_by_consumer_flag_and_custom_caps() {
 
 #[test]
 fn verify_consumers_fails_fast_on_consumer_eval_failure() {
-    let Some(fx) = setup_fixture() else {
+    let Some((fx, out)) = run_fixture_fast_build(NIX_FAST_BUILD_FAIL_SH, &[]) else {
         return;
     };
-    write_executable(
-        &fx.bin_dir.join("nix-fast-build"),
-        "#!/bin/sh\n\
-         printf '%s\\n' \"$PWD\" >> \"$CALL_LOG\"\n\
-         echo 'error: attribute removedOutput missing' >&2\n\
-         exit 1\n",
-    );
-
-    let env = base_env(&fx);
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.worktree_path.to_string_lossy().into_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
-        &env,
-    );
     assert_eq!(out.exit_code, 1);
     assert!(out.stdout.contains("FAIL octo/consumer-a"));
     assert!(out.stdout.contains("attribute removedOutput missing"));
 
-    // Fail-fast: consumer-b must not have been evaluated after consumer-a failed.
     let logged = fs::read_to_string(&fx.call_log).unwrap_or_default();
     assert_eq!(logged.lines().count(), 1);
 }
 
 #[test]
 fn verify_consumers_rejects_stale_follows_warning_even_on_zero_exit() {
-    let Some(fx) = setup_fixture() else {
+    let Some((_, out)) = run_fixture_fast_build(NIX_FAST_BUILD_STALE_FOLLOWS_SH, &["--json"])
+    else {
         return;
     };
-    write_executable(
-        &fx.bin_dir.join("nix-fast-build"),
-        "#!/bin/sh\n\
-         echo \"warning: input 'lib/old-input' follows a non-existent input 'removed-dep'\" >&2\n\
-         exit 0\n",
-    );
-
-    let env = base_env(&fx);
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.worktree_path.to_string_lossy().into_owned(),
-        "--json".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
-        &env,
-    );
     assert_eq!(out.exit_code, 1);
 
     let parsed: Result<Value, _> = serde_json::from_str(&out.stdout);
@@ -357,13 +277,7 @@ fn verify_with_check_follows_rejects_stale_follows_warning() {
     let Some(fx) = setup_fixture() else {
         return;
     };
-    write_executable(
-        &fx.bin_dir.join("nix"),
-        "#!/bin/sh\n\
-         echo \"warning: input 'consumer-a/old' follows a non-existent input 'gone'\" >&2\n\
-         echo '{}'\n\
-         exit 0\n",
-    );
+    exec::write_executable(&fx.bin_dir.join("nix"), NIX_STALE_FOLLOWS_SH);
 
     let snapshot = json!({
         "repositories": {
@@ -395,28 +309,22 @@ fn verify_with_check_follows_rejects_stale_follows_warning() {
         "compares": []
     });
     let snap_path = fx.root.join("snapshot.json");
-    assert!(
-        fs::write(
-            &snap_path,
-            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    json_fixture::write_json(&snap_path, &snapshot);
 
-    let env = base_env(&fx);
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--snapshot".to_owned(),
-        snap_path.to_string_lossy().into_owned(),
-        "--check-follows".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
+    let env = build_smoke_env(&fx.root, &fx.bin_dir, &fx.call_log);
+    let plan_str = fx.plan_path.to_string_lossy().into_owned();
+    let snap_str = snap_path.to_string_lossy().into_owned();
+    let out = common::run_cli(
+        &[
+            "verify",
+            "--plan",
+            &plan_str,
+            "--snapshot",
+            &snap_str,
+            "--check-follows",
+        ],
+        &fx.root,
+        &fx.root,
         &env,
     );
     assert_eq!(out.exit_code, 1);
@@ -428,48 +336,20 @@ fn verify_consumers_rejects_zero_eval_workers_or_missing_worktree() {
     let Some(fx) = setup_fixture() else {
         return;
     };
-    let env = base_env(&fx);
+    let env = build_smoke_env(&fx.root, &fx.bin_dir, &fx.call_log);
 
-    let zero_workers = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.worktree_path.to_string_lossy().into_owned(),
-        "--eval-workers".to_owned(),
-        "0".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &zero_workers,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
+    let out = run_verify_consumers(
+        &fx.root,
+        &fx.plan_path,
+        &fx.worktree_path,
         &env,
+        &["--eval-workers", "0"],
     );
     assert_eq!(out.exit_code, 2);
     assert!(out.stderr.contains("--eval-workers must be at least 1"));
 
-    let missing_wt = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        fx.plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        fx.root
-            .join("does-not-exist")
-            .to_string_lossy()
-            .into_owned(),
-    ];
-    let out2 = cli::run_with_context(
-        &missing_wt,
-        &fx.root.to_string_lossy(),
-        &fx.root.to_string_lossy(),
-        &env,
-    );
+    let missing_wt = fx.root.join("does-not-exist");
+    let out2 = run_verify_consumers(&fx.root, &fx.plan_path, &missing_wt, &env, &[]);
     assert_eq!(out2.exit_code, 2);
     assert!(out2.stderr.contains("worktree does not exist"));
 }
@@ -506,73 +386,35 @@ fn verify_consumers_canonicalizes_symlinked_checkout_and_worktree_paths() {
     assert!(std::os::unix::fs::symlink(&real_consumer, &symlink_consumer).is_ok());
     assert!(std::os::unix::fs::symlink(&real_wt, &symlink_wt).is_ok());
 
-    let write_lock = |d: &Path, val: &Value| {
-        let text = serde_json::to_string_pretty(val).unwrap_or_default();
-        assert!(fs::write(d.join("flake.lock"), text).is_ok());
-    };
-    write_lock(
-        &real_lib,
+    json_fixture::write_json(
+        &real_lib.join("flake.lock"),
         &lock_with_direct_inputs(&[("nixpkgs", "NixOS", "nixpkgs")]),
     );
-    write_lock(
-        &real_consumer,
+    json_fixture::write_json(
+        &real_consumer.join("flake.lock"),
         &lock_with_direct_inputs(&[("lib", "octo", "lib")]),
     );
 
-    let plan_yaml = format!(
-        "name: symlink-smoke\n\
-         repositories:\n\
-         \x20\x20octo/lib:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         \x20\x20octo/consumer-a:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n",
-        symlink_lib.display(),
-        symlink_consumer.display(),
-    );
     let plan_path = root.join("plan.yaml");
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            SYMLINK_SMOKE_PLAN_YAML,
+            &[
+                ("__LIB_CHECKOUT__", &symlink_lib.to_string_lossy()),
+                (
+                    "__CONSUMER_A_CHECKOUT__",
+                    &symlink_consumer.to_string_lossy(),
+                ),
+            ],
+        ),
+    );
 
     let call_log = root.join("calls.log");
-    write_executable(
-        &bin_dir.join("nix-fast-build"),
-        "#!/bin/sh\nprintf '%s | %s\\n' \"$PWD\" \"$*\" >> \"$CALL_LOG\"\nexit 0\n",
-    );
+    exec::write_executable(&bin_dir.join("nix-fast-build"), NIX_FAST_BUILD_OK_SH);
 
-    let existing_path = std::env::var("PATH").unwrap_or_default();
-    let mut env = BTreeMap::new();
-    env.insert(
-        "PATH".to_owned(),
-        format!("{}:{existing_path}", bin_dir.display()),
-    );
-    env.insert("HOME".to_owned(), root.to_string_lossy().into_owned());
-    env.insert(
-        "XDG_CONFIG_HOME".to_owned(),
-        root.join("xdg-config").to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "CALL_LOG".to_owned(),
-        call_log.to_string_lossy().into_owned(),
-    );
-
-    let args = vec![
-        "nix-flake-bump-cascade".to_owned(),
-        "verify-consumers".to_owned(),
-        "--plan".to_owned(),
-        plan_path.to_string_lossy().into_owned(),
-        "--target".to_owned(),
-        "octo/lib".to_owned(),
-        "--worktree".to_owned(),
-        symlink_wt.to_string_lossy().into_owned(),
-        "--json".to_owned(),
-    ];
-    let out = cli::run_with_context(
-        &args,
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    let env = build_smoke_env(root, &bin_dir, &call_log);
+    let out = run_verify_consumers(root, &plan_path, &symlink_wt, &env, &["--json"]);
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
 
     let canonical_wt = fs::canonicalize(&real_wt).unwrap_or_else(|_| real_wt.clone());

@@ -1,65 +1,118 @@
+mod common;
+#[path = "common/exec.rs"]
+mod exec;
+#[path = "common/git.rs"]
+mod git_fixture;
+#[path = "common/json.rs"]
+mod json_fixture;
+#[path = "common/template.rs"]
+mod template;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nix_flake_bump_cascade::{cli, journal, orchestrator, plan_files, state_folder, steps};
-use serde_json::json;
+use nix_flake_bump_cascade::orchestrator::RunRequest;
+use nix_flake_bump_cascade::plan::EffectivePlan;
+use nix_flake_bump_cascade::{journal, orchestrator, plan_files, state_folder, steps};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
-fn run_git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "Test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "Test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .status();
-    assert!(
-        status.is_ok_and(|s| s.success()),
-        "git {args:?} failed in {}",
-        dir.display()
-    );
+const INTEGRATION_PLAN_YAML: &str = include_str!("fixtures/orchestrator/integration-plan.yaml");
+const CORRUPT_JOURNAL_PLAN_YAML: &str =
+    include_str!("fixtures/orchestrator/corrupt-journal-plan.yaml");
+const RETRY_PLAN_YAML: &str = include_str!("fixtures/orchestrator/retry-plan.yaml");
+const GUARD_PLAN_YAML: &str = include_str!("fixtures/orchestrator/guard-plan.yaml");
+const DAG_ISOLATION_PLAN_YAML: &str = include_str!("fixtures/orchestrator/dag-isolation-plan.yaml");
+const PLACEMENT_PLAN_YAML: &str = include_str!("fixtures/orchestrator/placement-plan.yaml");
+const MARSHAL_STUB_SH: &str = include_str!("fixtures/orchestrator/git-marshal-stub.sh");
+const MARSHAL_ARGS_STUB_SH: &str = include_str!("fixtures/orchestrator/git-marshal-args-stub.sh");
+const MERGE_STUB_SH: &str = include_str!("fixtures/orchestrator/git-merge-train-stub.sh");
+const NIX_SED_STUB_SH: &str = include_str!("fixtures/orchestrator/nix-sed-stub.sh");
+const NIX_DIRTY_ONCE_STUB_SH: &str = include_str!("fixtures/orchestrator/nix-dirty-once-stub.sh");
+const MARSHAL_FAIL_ONCE_STUB_SH: &str =
+    include_str!("fixtures/orchestrator/git-marshal-fail-once-stub.sh");
+const CHECK_FAIL_ONCE_SH: &str = include_str!("fixtures/orchestrator/check-fail-once.sh");
+const NIX_APPEND_STUB_SH: &str = include_str!("fixtures/orchestrator/nix-append-stub.sh");
+const MARSHAL_DAG_STUB_SH: &str = include_str!("fixtures/orchestrator/git-marshal-dag-stub.sh");
+const NIX_REWRITE_LOCK_STUB_SH: &str =
+    include_str!("fixtures/orchestrator/nix-rewrite-lock-stub.sh");
+
+struct ConsumerWorkspace {
+    leaf_checkout: PathBuf,
+    consumer_checkout: PathBuf,
+    bin_dir: PathBuf,
 }
 
-fn write_executable(path: &Path, content: &str) {
-    assert!(fs::write(path, content).is_ok());
-    let perms = fs::Permissions::from_mode(0o755);
-    assert!(fs::set_permissions(path, perms).is_ok());
-}
-
-#[test]
-fn end_to_end_cascade_delegates_to_git_marshal_and_git_merge_train() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
-        return;
-    };
-    let root = dir.path();
-
-    // 1. Create a bare origin and local checkout for octo/consumer
+fn setup_consumer_workspace(root: &Path) -> ConsumerWorkspace {
     let bare = root.join("origin/consumer.git");
-    let checkout = root.join("checkouts/consumer");
-    assert!(fs::create_dir_all(&bare).is_ok());
-    assert!(fs::create_dir_all(&checkout).is_ok());
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&checkout, &["init", "-b", "main"]);
-    run_git(
-        &checkout,
-        &["remote", "add", "origin", &bare.to_string_lossy()],
+    let consumer_checkout = root.join("checkouts/consumer");
+    let leaf_checkout = root.join("checkouts/leaf");
+    let bin_dir = root.join("bin");
+    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
+    assert!(fs::create_dir_all(&bin_dir).is_ok());
+    git_fixture::init_origin_and_checkout(
+        &bare,
+        &consumer_checkout,
+        git_fixture::CONSUMER_FLAKE_LOCK,
     );
+    ConsumerWorkspace {
+        leaf_checkout,
+        consumer_checkout,
+        bin_dir,
+    }
+}
 
-    let initial_lock = json!({
+fn auth_snapshot_value() -> Value {
+    serde_json::from_str(git_fixture::AUTH_SNAPSHOT_JSON).unwrap_or(Value::Null)
+}
+
+fn state_env(root: &Path) -> (BTreeMap<String, String>, PathBuf) {
+    let state_home = root.join("state");
+    let env = BTreeMap::from([(
+        "XDG_STATE_HOME".to_owned(),
+        state_home.to_string_lossy().into_owned(),
+    )]);
+    let state_root = state_folder::state_root(&env);
+    (env, state_root)
+}
+
+fn load_plan_for(root: &Path, plan_path: &Path) -> Option<EffectivePlan> {
+    let root_str = root.to_string_lossy();
+    let plan_str = plan_path.to_string_lossy();
+    let effective = plan_files::load_plan(&root_str, &root_str, &plan_str);
+    assert!(effective.is_ok(), "plan load failed: {effective:?}");
+    effective.ok()
+}
+
+fn run_cascade_with_bin(
+    plan: &EffectivePlan,
+    plan_path: &Path,
+    snapshot: &Value,
+    state_root: &Path,
+    marshal_stub: &Path,
+    bin_dir: &Path,
+) -> orchestrator::RunOutcome {
+    let child_env = BTreeMap::from([("PATH".to_owned(), exec::prepend_path(bin_dir))]);
+    let plan_str = plan_path.to_string_lossy();
+    let marshal_str = marshal_stub.to_string_lossy();
+    let request = RunRequest::new(plan, &plan_str, snapshot, state_root, &marshal_str)
+        .with_child_env(&child_env);
+    orchestrator::run_cascade(&request)
+}
+
+fn dep_lock(dep_repo: &str, dep_rev: &str) -> Value {
+    json!({
         "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
+            "root": { "inputs": { "dep": "dep" } },
+            "dep": {
+                "original": { "type": "github", "owner": "octo", "repo": dep_repo },
                 "locked": {
                     "type": "github",
                     "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "repo": dep_repo,
+                    "rev": dep_rev,
                     "lastModified": 1_700_000_000,
                     "narHash": "sha256-AAAA"
                 }
@@ -67,103 +120,63 @@ fn end_to_end_cascade_delegates_to_git_marshal_and_git_merge_train() {
         },
         "root": "root",
         "version": 7
-    });
-    assert!(
-        fs::write(
-            checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
-    run_git(&checkout, &["add", "flake.lock"]);
-    run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
-    run_git(&checkout, &["push", "-u", "origin", "main"]);
+    })
+}
 
-    // 2. Stub binaries: `git-marshal` and `git-merge-train` (and `nix` via PATH override or custom check)
-    let bin_dir = root.join("bin");
-    assert!(fs::create_dir_all(&bin_dir).is_ok());
+#[test]
+fn end_to_end_cascade_delegates_to_git_marshal_and_git_merge_train() {
+    let Some(dir) = TempDir::new().ok() else {
+        return;
+    };
+    let root = dir.path();
+    let ws = setup_consumer_workspace(root);
+
     let marshal_log = root.join("marshal-calls.log");
     let merge_log = root.join("merge-calls.log");
+    let marshal_stub = ws.bin_dir.join("git-marshal");
+    let merge_stub = ws.bin_dir.join("git-merge-train");
 
-    let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
+    exec::write_executable(
         &marshal_stub,
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\necho \"created: https://github.com/octo/consumer/pull/7\"\n",
-            marshal_log.display()
+        &template::render_template(
+            MARSHAL_STUB_SH,
+            &[
+                ("__LOG_FILE__", &marshal_log.to_string_lossy()),
+                ("__PR_NUM__", "7"),
+            ],
         ),
     );
-
-    let merge_stub = bin_dir.join("git-merge-train");
-    write_executable(
+    exec::write_executable(
         &merge_stub,
-        &format!(
-            "#!/bin/sh\necho \"$@\" >> \"{}\"\necho \"merged wave\"\n",
-            merge_log.display()
+        &template::render_template(
+            MERGE_STUB_SH,
+            &[("__LOG_FILE__", &merge_log.to_string_lossy())],
         ),
     );
 
-    // 3. Plan pointing at stubbed git-merge-train and using a no-op check
-    let leaf_checkout = root.join("checkouts/leaf");
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: integration
-repositories:
-  octo/leaf:
-    checkout: {}
-    default-branch: main
-  octo/consumer:
-    checkout: {}
-    default-branch: main
-check:
-  default: "true"
-merge:
-  command: ["{}", --from, "{{list}}", --report, "{{report}}"]
-"#,
-                leaf_checkout.display(),
-                checkout.display(),
-                merge_stub.display(),
-            )
-        )
-        .is_ok()
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            INTEGRATION_PLAN_YAML,
+            &[
+                ("__LEAF_CHECKOUT__", &ws.leaf_checkout.to_string_lossy()),
+                (
+                    "__CONSUMER_CHECKOUT__",
+                    &ws.consumer_checkout.to_string_lossy(),
+                ),
+                ("__MERGE_STUB__", &merge_stub.to_string_lossy()),
+            ],
+        ),
     );
 
+    let snapshot = auth_snapshot_value();
     let snapshot_path = root.join("snapshot.json");
-    let snapshot = json!({
-        "repositories": {
-            "octo/leaf": {
-                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
-            },
-            "octo/consumer": {
-                "tip": "cccccccccccccccccccccccccccccccccccccccc",
-                "flakes": { ".": initial_lock }
-            }
-        },
-        "compares": [
-            {
-                "repository": "octo/leaf",
-                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "files": ["src/default.nix"]
-            }
-        ]
-    });
-    assert!(
-        fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    json_fixture::write_json(&snapshot_path, &snapshot);
 
-    // 4. Test `git-marshal sync` helper directly
+    // 1. Test `git-marshal sync` helper directly.
     let sync_res = orchestrator::run_git_marshal_sync(
-        &checkout,
+        &ws.consumer_checkout,
         "octo/consumer",
         "main",
         "bump-flake-inputs-integration-root",
@@ -182,7 +195,7 @@ merge:
         "unexpected git-marshal invocation: {marshal_calls}"
     );
 
-    // 5. Test `merge-list.txt` + `git-merge-train` invocation
+    // 2. Dry-run, verify, skip, status, and retry round-trip through CLI.
     let state_home = root.join("state");
     let env = BTreeMap::from([
         (
@@ -194,119 +207,82 @@ merge:
             marshal_stub.to_string_lossy().into_owned(),
         ),
     ]);
+    let plan_str = plan_path.to_string_lossy().into_owned();
+    let snap_str = snapshot_path.to_string_lossy().into_owned();
 
-    // Dry-run works cleanly
-    let dry_out = cli::run_with_context(
+    let dry_out = common::run_cli(
         &[
-            "nix-flake-bump-cascade".to_owned(),
-            "run".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-            "--dry-run".to_owned(),
+            "run",
+            "--plan",
+            &plan_str,
+            "--snapshot",
+            &snap_str,
+            "--dry-run",
         ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+        root,
+        root,
         &env,
     );
     assert_eq!(dry_out.exit_code, 0, "stderr: {}", dry_out.stderr);
     assert!(dry_out.stdout.contains("octo/consumer~1"));
 
-    // Verify fails with exit 1 when an input is behind
-    let verify_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "verify".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let verify_out = common::run_cli(
+        &["verify", "--plan", &plan_str, "--snapshot", &snap_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(verify_out.exit_code, 1);
 
-    // Seed a snapshot event in the journal so skip/retry validate against known steps.
-    let seeded_plan = plan_files::load_plan(
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &plan_path.to_string_lossy(),
-    );
-    assert!(seeded_plan.is_ok());
-    if let Ok(eff) = seeded_plan {
-        let deriv = steps::derive_steps(&eff, &snapshot);
-        let sroot = state_folder::state_root(&env);
-        let files = state_folder::run_files(&sroot, eff.name());
-        assert!(journal::append(&files.journal, &orchestrator::snapshot_event(&deriv)).is_ok());
-    }
+    let Some(plan) = load_plan_for(root, &plan_path) else {
+        return;
+    };
+    let deriv = steps::derive_steps(&plan, &snapshot);
+    let sroot = state_folder::state_root(&env);
+    let files = state_folder::run_files(&sroot, plan.name());
+    assert!(journal::append(&files.journal, &orchestrator::snapshot_event(&deriv)).is_ok());
 
-    // Skip + status + retry round-trip through CLI
-    let skip_out = cli::run_with_context(
+    let skip_out = common::run_cli(
         &[
-            "nix-flake-bump-cascade".to_owned(),
-            "skip".to_owned(),
-            "octo/consumer~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--reason".to_owned(),
-            "upstream broken".to_owned(),
+            "skip",
+            "octo/consumer~1",
+            "--plan",
+            &plan_str,
+            "--reason",
+            "upstream broken",
         ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+        root,
+        root,
         &env,
     );
     assert_eq!(skip_out.exit_code, 0);
 
-    let status_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "status".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let status_out = common::run_cli(
+        &["status", "--plan", &plan_str, "--snapshot", &snap_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(status_out.exit_code, 0);
     assert!(status_out.stdout.contains("skipped"));
 
-    let retry_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "retry".to_owned(),
-            "octo/consumer~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let retry_out = common::run_cli(
+        &["retry", "octo/consumer~1", "--plan", &plan_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(retry_out.exit_code, 0);
 
-    // Direct merge command delegation to git-merge-train
-    let effective = nix_flake_bump_cascade::plan_files::load_plan(
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &plan_path.to_string_lossy(),
-    );
-    assert!(effective.is_ok());
-    if let Ok(plan) = effective {
-        let mlist = root.join("merge-list.txt");
-        let report = root.join("report.md");
-        assert!(orchestrator::write_merge_list(&mlist, &[("octo/consumer".to_owned(), 7)]).is_ok());
-        let merge_res = orchestrator::run_merge_command(&plan, &mlist, &report);
-        assert!(merge_res.is_ok(), "merge command failed: {merge_res:?}");
-        let merge_calls = fs::read_to_string(&merge_log).unwrap_or_default();
-        assert!(merge_calls.contains("--from"));
-        assert!(merge_calls.contains("--report"));
-    }
+    // 3. Direct merge command delegation to git-merge-train.
+    let mlist = root.join("merge-list.txt");
+    let report = root.join("report.md");
+    assert!(orchestrator::write_merge_list(&mlist, &[("octo/consumer".to_owned(), 7)]).is_ok());
+    let merge_res = orchestrator::run_merge_command(&plan, &mlist, &report);
+    assert!(merge_res.is_ok(), "merge command failed: {merge_res:?}");
+    let merge_calls = fs::read_to_string(&merge_log).unwrap_or_default();
+    assert!(merge_calls.contains("--from"));
+    assert!(merge_calls.contains("--report"));
 }
 
 #[test]
@@ -317,11 +293,11 @@ fn run_git_marshal_sync_passes_explicit_origin_range() {
     let root = dir.path();
     let marshal_log = root.join("marshal-args.log");
     let marshal_stub = root.join("git-marshal");
-    write_executable(
+    exec::write_executable(
         &marshal_stub,
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\necho \"created: https://github.com/octo/app/pull/42\"\n",
-            marshal_log.display()
+        &template::render_template(
+            MARSHAL_ARGS_STUB_SH,
+            &[("__LOG_FILE__", &marshal_log.to_string_lossy())],
         ),
     );
 
@@ -358,137 +334,51 @@ fn run_cascade_exits_nonzero_when_journal_is_corrupted_during_step() {
         return;
     };
     let root = dir.path();
+    let ws = setup_consumer_workspace(root);
 
-    let bare = root.join("origin/consumer.git");
-    let checkout = root.join("checkouts/consumer");
-    let leaf_checkout = root.join("checkouts/leaf");
-    assert!(fs::create_dir_all(&bare).is_ok());
-    assert!(fs::create_dir_all(&checkout).is_ok());
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&checkout, &["init", "-b", "main"]);
-    run_git(
-        &checkout,
-        &["remote", "add", "origin", &bare.to_string_lossy()],
-    );
-
-    let initial_lock = json!({
-        "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
-                "locked": {
-                    "type": "github",
-                    "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "lastModified": 1_700_000_000,
-                    "narHash": "sha256-AAAA"
-                }
-            }
-        },
-        "root": "root",
-        "version": 7
-    });
-    assert!(
-        fs::write(
-            checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
-    run_git(&checkout, &["add", "flake.lock"]);
-    run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
-    run_git(&checkout, &["push", "-u", "origin", "main"]);
-
-    let bin_dir = root.join("bin");
-    assert!(fs::create_dir_all(&bin_dir).is_ok());
-    let nix_stub = bin_dir.join("nix");
-    write_executable(
-        &nix_stub,
-        "#!/bin/sh\nsed -i.bak 's/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/g' flake.lock && rm -f flake.lock.bak\n",
-    );
-    let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
+    exec::write_executable(&ws.bin_dir.join("nix"), NIX_SED_STUB_SH);
+    let marshal_stub = ws.bin_dir.join("git-marshal");
+    exec::write_executable(
         &marshal_stub,
-        "#!/bin/sh\necho \"created: https://github.com/octo/consumer/pull/11\"\n",
+        &template::render_template(
+            MARSHAL_STUB_SH,
+            &[
+                ("__LOG_FILE__", &root.join("marshal.log").to_string_lossy()),
+                ("__PR_NUM__", "11"),
+            ],
+        ),
     );
 
     let state_root = root.join("state");
     let files = state_folder::run_files(&state_root, "corrupt-journal");
 
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: corrupt-journal
-repositories:
-  octo/leaf:
-    checkout: {}
-    default-branch: main
-  octo/consumer:
-    checkout: {}
-    default-branch: main
-check:
-  default: "printf 'CORRUPT_NON_JSON_LINE\\n' >> '{}'"
-"#,
-                leaf_checkout.display(),
-                checkout.display(),
-                files.journal.display(),
-            )
-        )
-        .is_ok()
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            CORRUPT_JOURNAL_PLAN_YAML,
+            &[
+                ("__LEAF_CHECKOUT__", &ws.leaf_checkout.to_string_lossy()),
+                (
+                    "__CONSUMER_CHECKOUT__",
+                    &ws.consumer_checkout.to_string_lossy(),
+                ),
+                ("__JOURNAL_PATH__", &files.journal.to_string_lossy()),
+            ],
+        ),
     );
 
-    let snapshot = json!({
-        "repositories": {
-            "octo/leaf": {
-                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
-            },
-            "octo/consumer": {
-                "tip": "cccccccccccccccccccccccccccccccccccccccc",
-                "flakes": { ".": initial_lock }
-            }
-        },
-        "compares": [
-            {
-                "repository": "octo/leaf",
-                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "files": ["src/default.nix"]
-            }
-        ]
-    });
-
-    let effective = plan_files::load_plan(
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &plan_path.to_string_lossy(),
-    );
-    assert!(effective.is_ok());
-    let Ok(plan) = effective else {
+    let Some(plan) = load_plan_for(root, &plan_path) else {
         return;
     };
-
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let child_env = BTreeMap::from([("PATH".to_owned(), path_env)]);
-
-    let outcome = orchestrator::run_cascade_with_env(
+    let snapshot = auth_snapshot_value();
+    let outcome = run_cascade_with_bin(
         &plan,
-        &plan_path.to_string_lossy(),
+        &plan_path,
         &snapshot,
-        &nix_flake_bump_cascade::convergence::PinMap::default(),
         &state_root,
-        false,
-        false,
-        &marshal_stub.to_string_lossy(),
-        &child_env,
+        &marshal_stub,
+        &ws.bin_dir,
     );
     assert_eq!(
         outcome.exit_code, 1,
@@ -508,200 +398,90 @@ fn retry_resets_dirty_worktree_and_force_pushes_clean_single_commit() {
         return;
     };
     let root = dir.path();
+    let ws = setup_consumer_workspace(root);
 
-    let bare = root.join("origin/consumer.git");
-    let checkout = root.join("checkouts/consumer");
-    let leaf_checkout = root.join("checkouts/leaf");
-    assert!(fs::create_dir_all(&bare).is_ok());
-    assert!(fs::create_dir_all(&checkout).is_ok());
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&checkout, &["init", "-b", "main"]);
-    run_git(&checkout, &["config", "user.name", "Test"]);
-    run_git(&checkout, &["config", "user.email", "test@example.com"]);
-    run_git(
-        &checkout,
-        &["remote", "add", "origin", &bare.to_string_lossy()],
-    );
-
-    let initial_lock = json!({
-        "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
-                "locked": {
-                    "type": "github",
-                    "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "lastModified": 1_700_000_000,
-                    "narHash": "sha256-AAAA"
-                }
-            }
-        },
-        "root": "root",
-        "version": 7
-    });
-    assert!(
-        fs::write(
-            checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
-    run_git(&checkout, &["add", "flake.lock"]);
-    run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
-    run_git(&checkout, &["push", "-u", "origin", "main"]);
-
-    let bin_dir = root.join("bin");
-    assert!(fs::create_dir_all(&bin_dir).is_ok());
-
-    // nix stub updates flake.lock and leaves a stray untracked file on the first run
     let nix_marker = root.join("nix-ran-once");
-    let nix_stub = bin_dir.join("nix");
-    write_executable(
-        &nix_stub,
-        &format!(
-            "#!/bin/sh\nsed -i.bak 's/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/g' flake.lock && rm -f flake.lock.bak\nif [ ! -f \"{}\" ]; then\n  touch \"{}\"\n  echo dirty > stale-artifact.txt\nfi\n",
-            nix_marker.display(),
-            nix_marker.display(),
+    exec::write_executable(
+        &ws.bin_dir.join("nix"),
+        &template::render_template(
+            NIX_DIRTY_ONCE_STUB_SH,
+            &[("__MARKER__", &nix_marker.to_string_lossy())],
         ),
     );
 
-    // git-marshal stub fails on attempt 1 (after commit + push already succeeded) and succeeds on attempt 2
     let pr_marker = root.join("pr-failed-once");
-    let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
+    let marshal_stub = ws.bin_dir.join("git-marshal");
+    exec::write_executable(
         &marshal_stub,
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{}\" ]; then\n  touch \"{}\"\n  echo \"transient pr failure\" >&2\n  exit 1\nfi\necho \"created: https://github.com/octo/consumer/pull/19\"\n",
-            pr_marker.display(),
-            pr_marker.display(),
+        &template::render_template(
+            MARSHAL_FAIL_ONCE_STUB_SH,
+            &[("__MARKER__", &pr_marker.to_string_lossy())],
         ),
     );
 
-    // check script fails on attempt 1, then passes on attempts 2 and 3
     let check_marker = root.join("check-failed-once");
     let check_script = root.join("check.sh");
-    write_executable(
+    exec::write_executable(
         &check_script,
-        &format!(
-            "#!/bin/sh\nif [ ! -f \"{}\" ]; then\n  touch \"{}\"\n  echo \"transient check failure\" >&2\n  exit 1\nfi\nexit 0\n",
-            check_marker.display(),
-            check_marker.display(),
+        &template::render_template(
+            CHECK_FAIL_ONCE_SH,
+            &[("__MARKER__", &check_marker.to_string_lossy())],
         ),
     );
 
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: retry-test
-repositories:
-  octo/leaf:
-    checkout: {}
-    default-branch: main
-  octo/consumer:
-    checkout: {}
-    default-branch: main
-check:
-  default: "{}"
-"#,
-                leaf_checkout.display(),
-                checkout.display(),
-                check_script.display(),
-            )
-        )
-        .is_ok()
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            RETRY_PLAN_YAML,
+            &[
+                ("__LEAF_CHECKOUT__", &ws.leaf_checkout.to_string_lossy()),
+                (
+                    "__CONSUMER_CHECKOUT__",
+                    &ws.consumer_checkout.to_string_lossy(),
+                ),
+                ("__CHECK_SCRIPT__", &check_script.to_string_lossy()),
+            ],
+        ),
     );
 
-    let snapshot = json!({
-        "repositories": {
-            "octo/leaf": {
-                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
-            },
-            "octo/consumer": {
-                "tip": "cccccccccccccccccccccccccccccccccccccccc",
-                "flakes": { ".": initial_lock }
-            }
-        },
-        "compares": [
-            {
-                "repository": "octo/leaf",
-                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "files": ["src/default.nix"]
-            }
-        ]
-    });
-
-    let effective = plan_files::load_plan(
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &plan_path.to_string_lossy(),
-    );
-    assert!(effective.is_ok());
-    let Ok(plan) = effective else {
+    let Some(plan) = load_plan_for(root, &plan_path) else {
         return;
     };
+    let snapshot = auth_snapshot_value();
+    let (env, state_root) = state_env(root);
+    let plan_str = plan_path.to_string_lossy().into_owned();
 
-    let state_home = root.join("state");
-    let env = BTreeMap::from([(
-        "XDG_STATE_HOME".to_owned(),
-        state_home.to_string_lossy().into_owned(),
-    )]);
-    let state_root = state_folder::state_root(&env);
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let child_env = BTreeMap::from([("PATH".to_owned(), path_env)]);
-
-    // Attempt 1: fails in `check` after modifying flake.lock and creating stale-artifact.txt
-    let first = orchestrator::run_cascade_with_env(
+    // Attempt 1: fails in `check` after modifying flake.lock and creating stale-artifact.txt.
+    let first = run_cascade_with_bin(
         &plan,
-        &plan_path.to_string_lossy(),
+        &plan_path,
         &snapshot,
-        &nix_flake_bump_cascade::convergence::PinMap::default(),
         &state_root,
-        false,
-        false,
-        &marshal_stub.to_string_lossy(),
-        &child_env,
+        &marshal_stub,
+        &ws.bin_dir,
     );
     assert_eq!(first.exit_code, 10, "stderr: {}", first.stderr);
     let wt_path = root.join("checkouts/consumer.worktrees/retry-test-step-1");
     assert!(wt_path.join("stale-artifact.txt").exists());
 
-    // Retry after `check` failure
-    let retry_1 = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "retry".to_owned(),
-            "octo/consumer~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    // Retry after `check` failure.
+    let retry_1 = common::run_cli(
+        &["retry", "octo/consumer~1", "--plan", &plan_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(retry_1.exit_code, 0, "stderr: {}", retry_1.stderr);
 
-    // Attempt 2: worktree is cleanly reset, check passes, commit + push succeed, pr fails
-    let second = orchestrator::run_cascade_with_env(
+    // Attempt 2: worktree is cleanly reset, check passes, commit + push succeed, pr fails.
+    let second = run_cascade_with_bin(
         &plan,
-        &plan_path.to_string_lossy(),
+        &plan_path,
         &snapshot,
-        &nix_flake_bump_cascade::convergence::PinMap::default(),
         &state_root,
-        false,
-        false,
-        &marshal_stub.to_string_lossy(),
-        &child_env,
+        &marshal_stub,
+        &ws.bin_dir,
     );
     assert_eq!(second.exit_code, 10, "stderr: {}", second.stderr);
     assert!(
@@ -709,37 +489,27 @@ check:
         "stale untracked file from prior attempt must be removed on retry"
     );
 
-    // Retry after `pr` failure (branch already pushed to origin)
-    let retry_2 = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "retry".to_owned(),
-            "octo/consumer~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    // Retry after `pr` failure (branch already pushed to origin).
+    let retry_2 = common::run_cli(
+        &["retry", "octo/consumer~1", "--plan", &plan_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(retry_2.exit_code, 0, "stderr: {}", retry_2.stderr);
 
-    // Attempt 3: resets worktree again, commits cleanly, force-with-lease pushes, opens PR #19
-    let third = orchestrator::run_cascade_with_env(
+    // Attempt 3: resets worktree again, commits cleanly, force-with-lease pushes, opens PR #19.
+    let third = run_cascade_with_bin(
         &plan,
-        &plan_path.to_string_lossy(),
+        &plan_path,
         &snapshot,
-        &nix_flake_bump_cascade::convergence::PinMap::default(),
         &state_root,
-        false,
-        false,
-        &marshal_stub.to_string_lossy(),
-        &child_env,
+        &marshal_stub,
+        &ws.bin_dir,
     );
     assert_eq!(third.exit_code, 3, "stderr: {}", third.stderr);
     assert!(third.stdout.contains("opened octo/consumer~1"));
 
-    // Verify exactly 1 commit ahead of origin/main
     let count_out = Command::new("git")
         .args(["rev-list", "--count", "origin/main..HEAD"])
         .current_dir(&wt_path)
@@ -764,25 +534,20 @@ fn skip_and_retry_enforce_run_lock_and_reject_unknown_or_merged_steps() {
     assert!(fs::create_dir_all(&consumer_checkout).is_ok());
 
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: guard-test
-repositories:
-  octo/leaf:
-    checkout: {}
-    default-branch: main
-  octo/consumer:
-    checkout: {}
-    default-branch: main
-"#,
-                leaf_checkout.display(),
-                consumer_checkout.display(),
-            )
-        )
-        .is_ok()
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            GUARD_PLAN_YAML,
+            &[
+                ("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy()),
+                (
+                    "__CONSUMER_CHECKOUT__",
+                    &consumer_checkout.to_string_lossy(),
+                ),
+            ],
+        ),
     );
+    let plan_str = plan_path.to_string_lossy().into_owned();
 
     let state_home = root.join("state");
     let env = BTreeMap::from([(
@@ -793,18 +558,17 @@ repositories:
     let files = state_folder::run_files(&state_root, "guard-test");
 
     // 1. Before any snapshot exists, skip and retry reject with exit code 2 without creating journal.
-    let no_snap_skip = cli::run_with_context(
+    let no_snap_skip = common::run_cli(
         &[
-            "nix-flake-bump-cascade".to_owned(),
-            "skip".to_owned(),
-            "octo/consumer~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--reason".to_owned(),
-            "nope".to_owned(),
+            "skip",
+            "octo/consumer~1",
+            "--plan",
+            &plan_str,
+            "--reason",
+            "nope",
         ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+        root,
+        root,
         &env,
     );
     assert_eq!(no_snap_skip.exit_code, 2);
@@ -848,104 +612,73 @@ repositories:
     );
     let before_journal = fs::read_to_string(&files.journal).unwrap_or_default();
 
-    // 3. Unknown step IDs are rejected with exit code 2 and leave journal unchanged.
-    let bad_skip = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "skip".to_owned(),
-            "nonexistent-step".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--reason".to_owned(),
-            "typo".to_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
-    assert_eq!(bad_skip.exit_code, 2);
-    assert!(bad_skip.stderr.contains("unknown step"));
-
-    let bad_retry = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "retry".to_owned(),
-            "nonexistent-step".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
-    assert_eq!(bad_retry.exit_code, 2);
-    assert!(bad_retry.stderr.contains("unknown step"));
-
-    // 4. Already-merged steps are rejected with exit code 2 and leave journal unchanged.
-    let merged_skip = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "skip".to_owned(),
-            "octo/merged-repo~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--reason".to_owned(),
-            "already done".to_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
-    assert_eq!(merged_skip.exit_code, 2);
-    assert!(merged_skip.stderr.contains("already merged"));
-
-    let merged_retry = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "retry".to_owned(),
-            "octo/merged-repo~1".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
-    assert_eq!(merged_retry.exit_code, 2);
-    assert!(merged_retry.stderr.contains("already merged"));
-
+    // 3. Unknown and already-merged step IDs are rejected with exit code 2 and leave journal unchanged.
+    let rejection_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "skip",
+                "nonexistent-step",
+                "--plan",
+                &plan_str,
+                "--reason",
+                "typo",
+            ],
+            "unknown step",
+        ),
+        (
+            &["retry", "nonexistent-step", "--plan", &plan_str],
+            "unknown step",
+        ),
+        (
+            &[
+                "skip",
+                "octo/merged-repo~1",
+                "--plan",
+                &plan_str,
+                "--reason",
+                "already done",
+            ],
+            "already merged",
+        ),
+        (
+            &["retry", "octo/merged-repo~1", "--plan", &plan_str],
+            "already merged",
+        ),
+    ];
+    for (args, expected_err) in rejection_cases {
+        let out = common::run_cli(args, root, root, &env);
+        assert_eq!(out.exit_code, 2, "args: {args:?}");
+        assert!(
+            out.stderr.contains(expected_err),
+            "args: {args:?}, stderr: {}",
+            out.stderr
+        );
+    }
     assert_eq!(
         fs::read_to_string(&files.journal).unwrap_or_default(),
         before_journal,
         "rejected skip/retry calls must not modify journal.jsonl"
     );
 
-    // 5. While run.lock is held by an active run, skip and retry fail with exit code 1.
-    let lock_res = state_folder::with_run_lock(&files, &plan_path.to_string_lossy(), "run", || {
-        let locked_skip = cli::run_with_context(
+    // 4. While run.lock is held by an active run, skip and retry fail with exit code 1.
+    let lock_res = state_folder::with_run_lock(&files, &plan_str, "run", || {
+        let locked_skip = common::run_cli(
             &[
-                "nix-flake-bump-cascade".to_owned(),
-                "skip".to_owned(),
-                "octo/consumer~1".to_owned(),
-                "--plan".to_owned(),
-                plan_path.to_string_lossy().into_owned(),
-                "--reason".to_owned(),
-                "mid-wave".to_owned(),
+                "skip",
+                "octo/consumer~1",
+                "--plan",
+                &plan_str,
+                "--reason",
+                "mid-wave",
             ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
+            root,
+            root,
             &env,
         );
-        let locked_retry = cli::run_with_context(
-            &[
-                "nix-flake-bump-cascade".to_owned(),
-                "retry".to_owned(),
-                "octo/consumer~1".to_owned(),
-                "--plan".to_owned(),
-                plan_path.to_string_lossy().into_owned(),
-            ],
-            &root.to_string_lossy(),
-            &root.to_string_lossy(),
+        let locked_retry = common::run_cli(
+            &["retry", "octo/consumer~1", "--plan", &plan_str],
+            root,
+            root,
             &env,
         );
         (locked_skip, locked_retry)
@@ -971,56 +704,19 @@ fn dag_isolated_blocker_continuation_advances_independent_branches() {
     };
     let root = dir.path();
 
-    let make_dep_lock = |dep_repo: &str, dep_rev: &str| {
-        json!({
-            "nodes": {
-                "root": { "inputs": { "dep": "dep" } },
-                "dep": {
-                    "original": { "type": "github", "owner": "octo", "repo": dep_repo },
-                    "locked": {
-                        "type": "github",
-                        "owner": "octo",
-                        "repo": dep_repo,
-                        "rev": dep_rev,
-                        "lastModified": 1_700_000_000,
-                        "narHash": "sha256-AAAA"
-                    }
-                }
-            },
-            "root": "root",
-            "version": 7
-        })
-    };
-
-    let init_repo = |name: &str, lock_val: &serde_json::Value| {
+    let init_repo = |name: &str, lock_val: &Value| {
         let bare = root.join("origin").join(format!("{name}.git"));
         let checkout = root.join("checkouts").join(name);
-        assert!(fs::create_dir_all(&bare).is_ok());
-        assert!(fs::create_dir_all(&checkout).is_ok());
-        run_git(&bare, &["init", "--bare", "-b", "main"]);
-        run_git(&checkout, &["init", "-b", "main"]);
-        run_git(
-            &checkout,
-            &["remote", "add", "origin", &bare.to_string_lossy()],
-        );
-        assert!(
-            fs::write(
-                checkout.join("flake.lock"),
-                serde_json::to_string_pretty(lock_val).unwrap_or_default()
-            )
-            .is_ok()
-        );
-        run_git(&checkout, &["add", "flake.lock"]);
-        run_git(&checkout, &["commit", "-m", "Initial flake.lock"]);
-        run_git(&checkout, &["push", "-u", "origin", "main"]);
+        let lock_text = serde_json::to_string_pretty(lock_val).unwrap_or_default();
+        git_fixture::init_origin_and_checkout(&bare, &checkout, &lock_text);
         checkout
     };
 
     let base_lock = json!({ "nodes": { "root": {} }, "root": "root", "version": 7 });
-    let lib_a_lock = make_dep_lock("base", "0000000000000000000000000000000000000000");
-    let lib_b_lock = make_dep_lock("base", "0000000000000000000000000000000000000000");
-    let app_a_lock = make_dep_lock("lib-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-    let app_b_lock = make_dep_lock("lib-b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let lib_a_lock = dep_lock("base", "0000000000000000000000000000000000000000");
+    let lib_b_lock = dep_lock("base", "0000000000000000000000000000000000000000");
+    let app_a_lock = dep_lock("lib-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let app_b_lock = dep_lock("lib-b", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
 
     let base_co = init_repo("base", &base_lock);
     let lib_a_co = init_repo("lib-a", &lib_a_lock);
@@ -1030,54 +726,23 @@ fn dag_isolated_blocker_continuation_advances_independent_branches() {
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
-
-    // Stub `nix` that modifies flake.lock so `git commit` has a real diff.
-    let nix_stub = bin_dir.join("nix");
-    write_executable(&nix_stub, "#!/bin/sh\nprintf '\\n' >> flake.lock\nexit 0\n");
-
-    // Stub `git-marshal` that returns a unique PR number per repo.
+    exec::write_executable(&bin_dir.join("nix"), NIX_APPEND_STUB_SH);
     let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
-        &marshal_stub,
-        "#!/bin/sh\nrepo=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--repo\" ]; then repo=\"$2\"; shift 2; else shift; fi\ndone\ncase \"$repo\" in\n  *lib-b*) echo \"created: https://github.com/octo/lib-b/pull/11\" ;;\n  *app-b*) echo \"created: https://github.com/octo/app-b/pull/12\" ;;\n  *) echo \"created: https://github.com/$repo/pull/99\" ;;\nesac\n",
-    );
+    exec::write_executable(&marshal_stub, MARSHAL_DAG_STUB_SH);
 
-    // `octo/lib-a` fails its check; all other repos pass.
     let plan_path = root.join("plan.yaml");
-    assert!(
-        fs::write(
-            &plan_path,
-            format!(
-                r#"name: dag-isolation
-repositories:
-  octo/base:
-    checkout: {}
-    default-branch: main
-  octo/lib-a:
-    checkout: {}
-    default-branch: main
-  octo/lib-b:
-    checkout: {}
-    default-branch: main
-  octo/app-a:
-    checkout: {}
-    default-branch: main
-  octo/app-b:
-    checkout: {}
-    default-branch: main
-check:
-  default: "true"
-  repositories:
-    octo/lib-a: "echo check failed >&2; exit 1"
-"#,
-                base_co.display(),
-                lib_a_co.display(),
-                lib_b_co.display(),
-                app_a_co.display(),
-                app_b_co.display(),
-            )
-        )
-        .is_ok()
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            DAG_ISOLATION_PLAN_YAML,
+            &[
+                ("__BASE_CHECKOUT__", &base_co.to_string_lossy()),
+                ("__LIB_A_CHECKOUT__", &lib_a_co.to_string_lossy()),
+                ("__LIB_B_CHECKOUT__", &lib_b_co.to_string_lossy()),
+                ("__APP_A_CHECKOUT__", &app_a_co.to_string_lossy()),
+                ("__APP_B_CHECKOUT__", &app_b_co.to_string_lossy()),
+            ],
+        ),
     );
 
     let snapshot_path = root.join("snapshot.json");
@@ -1113,17 +778,10 @@ check:
             }
         ]
     });
-    assert!(
-        fs::write(
-            &snapshot_path,
-            serde_json::to_string_pretty(&snapshot).unwrap_or_default()
-        )
-        .is_ok()
-    );
+    json_fixture::write_json(&snapshot_path, &snapshot);
 
     let state_home = root.join("state");
-    let base_path = std::env::var("PATH").unwrap_or_default();
-    let env = BTreeMap::from([
+    let mut env = BTreeMap::from([
         (
             "XDG_STATE_HOME".to_owned(),
             state_home.to_string_lossy().into_owned(),
@@ -1132,32 +790,18 @@ check:
             "GIT_MARSHAL_BIN".to_owned(),
             marshal_stub.to_string_lossy().into_owned(),
         ),
-        (
-            "PATH".to_owned(),
-            format!("{}:{base_path}", bin_dir.display()),
-        ),
+        ("PATH".to_owned(), exec::prepend_path(&bin_dir)),
         ("GITHUB_TOKEN".to_owned(), "test-token".to_owned()),
-        ("GIT_AUTHOR_NAME".to_owned(), "Test".to_owned()),
-        ("GIT_AUTHOR_EMAIL".to_owned(), "test@example.com".to_owned()),
-        ("GIT_COMMITTER_NAME".to_owned(), "Test".to_owned()),
-        (
-            "GIT_COMMITTER_EMAIL".to_owned(),
-            "test@example.com".to_owned(),
-        ),
     ]);
+    git_fixture::insert_git_identity(&mut env);
+    let plan_str = plan_path.to_string_lossy().into_owned();
+    let snap_str = snapshot_path.to_string_lossy().into_owned();
 
-    // Wave 1: octo/lib-a~1 fails check, octo/app-a~1 is pruned (blocked), while independent octo/lib-b~1 advances and opens PR #11.
-    let wave1 = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "run".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    // Wave 1: octo/lib-a~1 fails check, octo/app-a~1 is pruned, independent octo/lib-b~1 opens PR #11.
+    let wave1 = common::run_cli(
+        &["run", "--plan", &plan_str, "--snapshot", &snap_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(wave1.exit_code, 10, "stderr: {}", wave1.stderr);
@@ -1191,17 +835,10 @@ check:
         .is_ok()
     );
 
-    let wave2 = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "run".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let wave2 = common::run_cli(
+        &["run", "--plan", &plan_str, "--snapshot", &snap_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(wave2.exit_code, 10, "stderr: {}", wave2.stderr);
@@ -1211,17 +848,10 @@ check:
         wave2.stdout
     );
 
-    let status_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "status".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--snapshot".to_owned(),
-            snapshot_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
+    let status_out = common::run_cli(
+        &["status", "--plan", &plan_str, "--snapshot", &snap_str],
+        root,
+        root,
         &env,
     );
     assert_eq!(status_out.exit_code, 0, "stderr: {}", status_out.stderr);
@@ -1250,146 +880,57 @@ fn run_places_worktree_under_configured_workspaces_root_through_symlink() {
     let repos_root = root.join("repos");
     let workspaces_root = root.join("workspaces");
     let real_checkout = repos_root.join("host.example/octo/consumer");
+    let leaf_checkout = repos_root.join("host.example/octo/leaf");
     let links_dir = root.join("links/octo");
-    assert!(fs::create_dir_all(&bare).is_ok());
-    assert!(fs::create_dir_all(&real_checkout).is_ok());
-    assert!(fs::create_dir_all(&links_dir).is_ok());
+    let bin_dir = root.join("bin");
+    for path in [&leaf_checkout, &links_dir, &bin_dir] {
+        assert!(fs::create_dir_all(path).is_ok());
+    }
 
+    git_fixture::init_origin_and_checkout(&bare, &real_checkout, git_fixture::CONSUMER_FLAKE_LOCK);
     let symlink_checkout = links_dir.join("consumer");
     assert!(std::os::unix::fs::symlink(&real_checkout, &symlink_checkout).is_ok());
 
-    run_git(&bare, &["init", "--bare", "-b", "main"]);
-    run_git(&real_checkout, &["init", "-b", "main"]);
-    run_git(
-        &real_checkout,
-        &["remote", "add", "origin", &bare.to_string_lossy()],
-    );
-
-    let initial_lock = json!({
-        "nodes": {
-            "root": { "inputs": { "leaf": "leaf" } },
-            "leaf": {
-                "original": { "type": "github", "owner": "octo", "repo": "leaf" },
-                "locked": {
-                    "type": "github",
-                    "owner": "octo",
-                    "repo": "leaf",
-                    "rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "lastModified": 1_700_000_000,
-                    "narHash": "sha256-AAAA"
-                }
-            }
-        },
-        "root": "root",
-        "version": 7
-    });
-    assert!(
-        fs::write(
-            real_checkout.join("flake.lock"),
-            serde_json::to_string_pretty(&initial_lock).unwrap_or_default()
-        )
-        .is_ok()
-    );
-    run_git(&real_checkout, &["add", "flake.lock"]);
-    run_git(&real_checkout, &["commit", "-m", "Initial flake.lock"]);
-    run_git(&real_checkout, &["push", "-u", "origin", "main"]);
-
-    let bin_dir = root.join("bin");
-    assert!(fs::create_dir_all(&bin_dir).is_ok());
-    write_executable(
-        &bin_dir.join("nix"),
-        "#!/bin/sh\n\
-         cat > flake.lock <<'EOF'\n\
-         {\"nodes\":{\"root\":{\"inputs\":{\"leaf\":\"leaf\"}},\"leaf\":{\"original\":{\"type\":\"github\",\"owner\":\"octo\",\"repo\":\"leaf\"},\"locked\":{\"type\":\"github\",\"owner\":\"octo\",\"repo\":\"leaf\",\"rev\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}},\"root\":\"root\",\"version\":7}\n\
-         EOF\n\
-         exit 0\n",
-    );
+    exec::write_executable(&bin_dir.join("nix"), NIX_REWRITE_LOCK_STUB_SH);
     let marshal_stub = bin_dir.join("git-marshal");
-    write_executable(
+    exec::write_executable(
         &marshal_stub,
-        "#!/bin/sh\necho \"https://github.com/octo/consumer/pull/42\"\n",
+        &template::render_template(
+            MARSHAL_STUB_SH,
+            &[
+                ("__LOG_FILE__", &root.join("marshal.log").to_string_lossy()),
+                ("__PR_NUM__", "42"),
+            ],
+        ),
     );
 
-    let leaf_checkout = repos_root.join("host.example/octo/leaf");
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-    let plan_yaml = format!(
-        "name: placement-test\n\
-         worktrees:\n\
-         \x20\x20repos-root: {}\n\
-         \x20\x20workspaces-root: {}\n\
-         repositories:\n\
-         \x20\x20octo/leaf:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         \x20\x20octo/consumer:\n\
-         \x20\x20\x20\x20checkout: {}\n\
-         \x20\x20\x20\x20default-branch: main\n\
-         pull-request:\n\
-         \x20\x20branch: cascade/{{name}}/{{dirs}}\n\
-         check:\n\
-         \x20\x20default: \"true\"\n",
-        repos_root.display(),
-        workspaces_root.display(),
-        leaf_checkout.display(),
-        symlink_checkout.display(),
-    );
     let plan_path = root.join("plan.yaml");
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
-
-    let snapshot = json!({
-        "repositories": {
-            "octo/leaf": {
-                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "flakes": { ".": { "nodes": { "root": {} }, "root": "root", "version": 7 } }
-            },
-            "octo/consumer": {
-                "tip": "cccccccccccccccccccccccccccccccccccccccc",
-                "flakes": { ".": initial_lock }
-            }
-        },
-        "compares": [
-            {
-                "repository": "octo/leaf",
-                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                "files": ["src/default.nix"]
-            }
-        ]
-    });
-
-    let effective = plan_files::load_plan(
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &plan_path.to_string_lossy(),
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            PLACEMENT_PLAN_YAML,
+            &[
+                ("__REPOS_ROOT__", &repos_root.to_string_lossy()),
+                ("__WORKSPACES_ROOT__", &workspaces_root.to_string_lossy()),
+                ("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy()),
+                ("__CONSUMER_CHECKOUT__", &symlink_checkout.to_string_lossy()),
+            ],
+        ),
     );
-    assert!(effective.is_ok(), "plan load failed: {effective:?}");
-    let Ok(plan) = effective else {
+
+    let Some(plan) = load_plan_for(root, &plan_path) else {
         return;
     };
+    let snapshot = auth_snapshot_value();
+    let (_, state_root) = state_env(root);
 
-    let state_home = root.join("state");
-    let env = BTreeMap::from([(
-        "XDG_STATE_HOME".to_owned(),
-        state_home.to_string_lossy().into_owned(),
-    )]);
-    let state_root = state_folder::state_root(&env);
-    let path_env = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let child_env = BTreeMap::from([("PATH".to_owned(), path_env)]);
-
-    let outcome = orchestrator::run_cascade_with_env(
+    let outcome = run_cascade_with_bin(
         &plan,
-        &plan_path.to_string_lossy(),
+        &plan_path,
         &snapshot,
-        &nix_flake_bump_cascade::convergence::PinMap::default(),
         &state_root,
-        false,
-        false,
-        &marshal_stub.to_string_lossy(),
-        &child_env,
+        &marshal_stub,
+        &bin_dir,
     );
     assert_eq!(outcome.exit_code, 3, "stderr: {}", outcome.stderr);
 

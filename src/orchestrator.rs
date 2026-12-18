@@ -240,16 +240,11 @@ fn run_cmd_capture(program: &str, args: &[&str], cwd: &Path) -> Result<String, S
     run_cmd_capture_with_env(program, args, cwd, &BTreeMap::new())
 }
 
-fn run_gated_cmd_capture_with_env(
+fn capture_command_output(
+    cmd: &mut Command,
     program: &str,
     args: &[&str],
-    cwd: &Path,
-    child_env: &BTreeMap<String, String>,
-    task_epoch_ms: u64,
 ) -> Result<String, String> {
-    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let mut cmd =
-        resource_gate::build_gated_command(program, &owned_args, cwd, child_env, task_epoch_ms);
     let output = cmd
         .output()
         .map_err(|e| format!("failed to run {program}: {e}"))?;
@@ -269,6 +264,19 @@ fn run_gated_cmd_capture_with_env(
     }
 }
 
+fn run_gated_cmd_capture_with_env(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    child_env: &BTreeMap<String, String>,
+    task_epoch_ms: u64,
+) -> Result<String, String> {
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut cmd =
+        resource_gate::build_gated_command(program, &owned_args, cwd, child_env, task_epoch_ms);
+    capture_command_output(&mut cmd, program, args)
+}
+
 fn run_cmd_capture_with_env(
     program: &str,
     args: &[&str],
@@ -280,23 +288,7 @@ fn run_cmd_capture_with_env(
     if !child_env.is_empty() {
         cmd.envs(child_env);
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to run {program}: {e}"))?;
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if output.status.success() {
-        Ok(combined)
-    } else {
-        Err(format!(
-            "{program} {} exited {}:\n{combined}",
-            args.join(" "),
-            output.status
-        ))
-    }
+    capture_command_output(&mut cmd, program, args)
 }
 
 /// Optional layout-agnostic worktree placement configuration from `plan.yaml`.
@@ -772,96 +764,95 @@ pub fn format_status(
     out
 }
 
-/// Runs the cascade wave executor on a loaded plan and snapshot.
-pub fn run_cascade(
-    plan: &EffectivePlan,
-    plan_file: &str,
-    snapshot: &Value,
-    state_root: &Path,
-    merge: bool,
-    dry_run: bool,
-    marshal_bin: &str,
-) -> RunOutcome {
-    run_cascade_with_pins(
-        plan,
-        plan_file,
-        snapshot,
-        &PinMap::default(),
-        state_root,
-        merge,
-        dry_run,
-        marshal_bin,
-    )
+/// Inputs and options for running a cascade wave via [`run_cascade`].
+pub struct RunRequest<'a> {
+    pub plan: &'a EffectivePlan,
+    pub plan_file: &'a str,
+    pub snapshot: &'a Value,
+    pub pins: Option<&'a PinMap>,
+    pub lane: steps::CascadeLane,
+    pub state_root: &'a Path,
+    pub merge: bool,
+    pub dry_run: bool,
+    pub marshal_bin: &'a str,
+    pub child_env: Option<&'a BTreeMap<String, String>>,
 }
 
-/// Runs the cascade wave executor with optional reference-lock pins for external inputs.
-#[allow(clippy::too_many_arguments)]
-pub fn run_cascade_with_pins(
-    plan: &EffectivePlan,
-    plan_file: &str,
-    snapshot: &Value,
-    pins: &PinMap,
-    state_root: &Path,
-    merge: bool,
-    dry_run: bool,
-    marshal_bin: &str,
-) -> RunOutcome {
-    run_cascade_with_env(
-        plan,
-        plan_file,
-        snapshot,
-        pins,
-        state_root,
-        merge,
-        dry_run,
-        marshal_bin,
-        &BTreeMap::new(),
-    )
+impl<'a> RunRequest<'a> {
+    /// Creates a cascade run request with default lane (`All`), no reference pins,
+    /// no automatic merge, non-dry-run mode, and no extra child environment overrides.
+    #[must_use]
+    pub fn new(
+        plan: &'a EffectivePlan,
+        plan_file: &'a str,
+        snapshot: &'a Value,
+        state_root: &'a Path,
+        marshal_bin: &'a str,
+    ) -> Self {
+        Self {
+            plan,
+            plan_file,
+            snapshot,
+            pins: None,
+            lane: steps::CascadeLane::All,
+            state_root,
+            merge: false,
+            dry_run: false,
+            marshal_bin,
+            child_env: None,
+        }
+    }
+
+    /// Sets optional reference-lock pins for external inputs.
+    #[must_use]
+    pub fn with_pins(mut self, pins: &'a PinMap) -> Self {
+        self.pins = Some(pins);
+        self
+    }
+
+    /// Sets the cascade lane filter (`All`, `FirstParty`, or `External`).
+    #[must_use]
+    pub fn with_lane(mut self, lane: steps::CascadeLane) -> Self {
+        self.lane = lane;
+        self
+    }
+
+    /// Controls whether the configured merge command executes after opening PRs.
+    #[must_use]
+    pub fn with_merge(mut self, merge: bool) -> Self {
+        self.merge = merge;
+        self
+    }
+
+    /// Controls dry-run mode (prints derived steps without mutating checkouts or state).
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
+
+    /// Sets child process environment overrides (such as `GITHUB_TOKEN` and `NIX_CONFIG`).
+    #[must_use]
+    pub fn with_child_env(mut self, child_env: &'a BTreeMap<String, String>) -> Self {
+        self.child_env = Some(child_env);
+        self
+    }
 }
 
-/// Runs the cascade wave executor with optional reference-lock pins and child
-/// environment overrides (such as `GITHUB_TOKEN` and `NIX_CONFIG`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_cascade_with_env(
-    plan: &EffectivePlan,
-    plan_file: &str,
-    snapshot: &Value,
-    pins: &PinMap,
-    state_root: &Path,
-    merge: bool,
-    dry_run: bool,
-    marshal_bin: &str,
-    child_env: &BTreeMap<String, String>,
-) -> RunOutcome {
-    run_cascade_with_lane(
-        plan,
-        plan_file,
-        snapshot,
-        pins,
-        steps::CascadeLane::All,
-        state_root,
-        merge,
-        dry_run,
-        marshal_bin,
-        child_env,
-    )
-}
-
-/// Runs the cascade wave executor with explicit `CascadeLane`, reference-lock
-/// pins, and child environment overrides.
-#[allow(clippy::too_many_arguments)]
-pub fn run_cascade_with_lane(
-    plan: &EffectivePlan,
-    plan_file: &str,
-    snapshot: &Value,
-    pins: &PinMap,
-    lane: steps::CascadeLane,
-    state_root: &Path,
-    merge: bool,
-    dry_run: bool,
-    marshal_bin: &str,
-    child_env: &BTreeMap<String, String>,
-) -> RunOutcome {
+/// Runs the cascade wave executor from a [`RunRequest`].
+pub fn run_cascade(request: &RunRequest<'_>) -> RunOutcome {
+    let default_pins = PinMap::default();
+    let pins = request.pins.unwrap_or(&default_pins);
+    let default_env = BTreeMap::new();
+    let child_env = request.child_env.unwrap_or(&default_env);
+    let plan = request.plan;
+    let plan_file = request.plan_file;
+    let snapshot = request.snapshot;
+    let lane = request.lane;
+    let state_root = request.state_root;
+    let merge = request.merge;
+    let dry_run = request.dry_run;
+    let marshal_bin = request.marshal_bin;
     let probs = steps::snapshot_problems(snapshot);
     if !probs.is_empty() {
         return RunOutcome {

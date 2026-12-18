@@ -1,21 +1,22 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::path::Path;
+#[cfg(unix)]
+#[path = "common/exec.rs"]
+mod exec;
+#[cfg(unix)]
+#[path = "common/template.rs"]
+mod template;
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
+
+#[cfg(unix)]
 use nix_flake_bump_cascade::resource_gate::{
     RESOURCE_GATE_BIN, RESOURCE_GATE_DISABLE_ENV, build_gated_command,
 };
 
 #[cfg(unix)]
-fn write_executable(path: &Path, contents: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::write(path, contents)?;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms)?;
-    Ok(())
-}
+const RESOURCE_GATE_STUB_SH: &str = include_str!("fixtures/resource-gate/resource-gate-stub.sh");
 
 #[cfg(unix)]
 #[test]
@@ -29,16 +30,15 @@ fn build_gated_command_wraps_with_batch_class_and_epoch_and_falls_back()
 
     let log_file = dir.path().join("gate.log");
     let fake_gate = bin_dir.join(RESOURCE_GATE_BIN);
-    write_executable(
+    exec::write_executable(
         &fake_gate,
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"$1\" = \"run\" ] && [ \"$2\" = \"--class\" ] && [ \"$3\" = \"batch\" ] && [ \"$4\" = \"--\" ]; then\n  shift 4\n  exec \"$@\"\nfi\nexit 99\n",
-            log_file.display()
+        &template::render_template(
+            RESOURCE_GATE_STUB_SH,
+            &[("__LOG_FILE__", &log_file.to_string_lossy())],
         ),
-    )?;
+    );
 
-    let system_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
-    let path_with_gate = format!("{}:{system_path}", bin_dir.display());
+    let path_with_gate = exec::prepend_path(&bin_dir);
     let epoch = 1_700_000_888_999_u64;
 
     // 1. Present on PATH: wraps with `resource-gate run --class batch --` and exports env vars.
