@@ -4,7 +4,9 @@
 }:
 {
   imports = [
+    inputs.devshell.flakeModule
     inputs.treefmt-nix.flakeModule
+    inputs.nix-dev-modules.flakeModules.default
   ];
 
   perSystem =
@@ -15,6 +17,23 @@
       ...
     }:
     {
+      nixDevModules = {
+        analysisShell = {
+          enable = true;
+          name = "nix-flake-bump-cascade-analysis";
+          languages = [ "rust" ];
+          extraPackages = [
+            pkgs.cargo
+            pkgs.rustc
+          ];
+        };
+
+        treefmtPresets = {
+          enable = true;
+          rust = true;
+        };
+      };
+
       checks = {
         package = config.packages.default;
 
@@ -29,12 +48,6 @@
       };
 
       treefmt = {
-        projectRootFile = "flake.nix";
-        programs = {
-          nixfmt.enable = true;
-          rustfmt.enable = true;
-          prettier.enable = true;
-        };
         # Test fixtures are compared byte for byte, and some are malformed
         # on purpose.
         settings.global.excludes = [
@@ -44,35 +57,20 @@
         ];
       };
 
-      devShells = {
-        default = pkgs.mkShell {
-          name = "nix-flake-bump-cascade-dev";
-          packages = [
-            pkgs.cargo
-            pkgs.cargo-nextest
-            pkgs.clippy
-            pkgs.git
-            pkgs.jq
-            pkgs.nixfmt
-            pkgs.rustc
-            pkgs.rustfmt
-            config.treefmt.build.wrapper
-          ];
-        };
-
-        # Opt-in structural analysis shell kept separate from devShells.default
-        # so routine direnv activation stays lean.
-        analysis = pkgs.mkShell {
-          name = "nix-flake-bump-cascade-analysis";
-          packages = [
-            pkgs.ast-grep
-            pkgs.cargo
-            pkgs.cargo-machete
-            pkgs.cargo-modules
-            pkgs.nix-tree
-            pkgs.rustc
-          ];
-        };
+      devshells.default = {
+        name = "nix-flake-bump-cascade-dev";
+        motd = "Entered nix-flake-bump-cascade-dev (run 'menu' for commands).";
+        packages = [
+          pkgs.cargo
+          pkgs.cargo-nextest
+          pkgs.clippy
+          pkgs.git
+          pkgs.jq
+          pkgs.nixfmt
+          pkgs.rustc
+          pkgs.rustfmt
+          config.treefmt.build.wrapper
+        ];
       };
     };
 }
