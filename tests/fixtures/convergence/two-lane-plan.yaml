@@ -1,0 +1,8 @@
+name: two-lane
+repositories:
+  octo/lib:
+    checkout: ./lib
+    default-branch: main
+  octo/app:
+    checkout: ./app
+    default-branch: main

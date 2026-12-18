@@ -1,0 +1,10 @@
+name: corrupt-journal
+repositories:
+  octo/leaf:
+    checkout: __LEAF_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main
+check:
+  default: "printf 'CORRUPT_NON_JSON_LINE\\n' >> '__JOURNAL_PATH__'"

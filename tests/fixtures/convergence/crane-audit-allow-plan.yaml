@@ -1,0 +1,14 @@
+name: crane-audit
+repositories:
+  octo/rust-app:
+    checkout: ./rust-app
+    default-branch: main
+audit:
+  allow-inputs:
+    - repository: octo/rust-app
+      input: ipetkov/crane
+      reason: Crane buildDepsOnly cache alignment
+    - repository: octo/rust-app
+      node: nixpkgs_2
+      input: NixOS/nixpkgs
+      reason: Crane buildDepsOnly cache alignment

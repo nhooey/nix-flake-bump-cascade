@@ -1,0 +1,21 @@
+name: dag-isolation
+repositories:
+  octo/base:
+    checkout: __BASE_CHECKOUT__
+    default-branch: main
+  octo/lib-a:
+    checkout: __LIB_A_CHECKOUT__
+    default-branch: main
+  octo/lib-b:
+    checkout: __LIB_B_CHECKOUT__
+    default-branch: main
+  octo/app-a:
+    checkout: __APP_A_CHECKOUT__
+    default-branch: main
+  octo/app-b:
+    checkout: __APP_B_CHECKOUT__
+    default-branch: main
+check:
+  default: "true"
+  repositories:
+    octo/lib-a: "echo check failed >&2; exit 1"

@@ -1,0 +1,9 @@
+name: agentelegraph-cascade
+ignore-paths: [skills-devshell]
+repositories:
+  nhooey/agentelegraph:
+    checkout: ./agentelegraph
+    default-branch: master
+  nhooey/agent-plugins-nixpkgs:
+    checkout: ./agent-plugins-nixpkgs
+    default-branch: master

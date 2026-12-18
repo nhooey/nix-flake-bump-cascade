@@ -282,79 +282,70 @@ impl CascadePlugins {
         }
     }
 
-    /// Returns the ordered [`ChildCredentials`] chain.
-    #[must_use]
-    pub fn child_chain(&self) -> Chain<'_, dyn ChildCredentials + '_> {
-        let mut providers: Vec<&dyn ChildCredentials> = Vec::new();
-        for id in &self.capabilities.child_credentials {
+    fn collect_providers<'a, T: ?Sized + 'a>(
+        &'a self,
+        ids: &[String],
+        env_as: impl Fn(&'a EnvPlugin) -> &'a T,
+        secretspec_as: impl Fn(&'a SecretSpecPlugin) -> &'a T,
+        none_as: impl Fn(&'a NonePlugin) -> &'a T,
+    ) -> Vec<&'a T> {
+        let mut providers = Vec::new();
+        for id in ids {
             match id.as_str() {
                 "env" => {
                     if let Some(p) = &self.env {
-                        providers.push(p);
+                        providers.push(env_as(p));
                     }
                 }
                 "secretspec" => {
                     if let Some(p) = &self.secretspec {
-                        providers.push(p);
+                        providers.push(secretspec_as(p));
                     }
                 }
-                "none" => providers.push(&self.none),
+                "none" => providers.push(none_as(&self.none)),
                 _ => {}
             }
         }
+        providers
+    }
+
+    /// Returns the ordered [`ChildCredentials`] chain.
+    #[must_use]
+    pub fn child_chain(&self) -> Chain<'_, dyn ChildCredentials + '_> {
         Chain {
             capability: Capability::ChildCredentials,
-            providers,
+            providers: self.collect_providers(
+                &self.capabilities.child_credentials,
+                |p| p as &dyn ChildCredentials,
+                |p| p as &dyn ChildCredentials,
+                |p| p as &dyn ChildCredentials,
+            ),
         }
     }
 
     /// Returns the ordered [`NixAccessToken`] chain.
     #[must_use]
     pub fn nix_chain(&self) -> Chain<'_, dyn NixAccessToken + '_> {
-        let mut providers: Vec<&dyn NixAccessToken> = Vec::new();
-        for id in &self.capabilities.nix_access_token {
-            match id.as_str() {
-                "env" => {
-                    if let Some(p) = &self.env {
-                        providers.push(p);
-                    }
-                }
-                "secretspec" => {
-                    if let Some(p) = &self.secretspec {
-                        providers.push(p);
-                    }
-                }
-                "none" => providers.push(&self.none),
-                _ => {}
-            }
-        }
         Chain {
             capability: Capability::NixAccessToken,
-            providers,
+            providers: self.collect_providers(
+                &self.capabilities.nix_access_token,
+                |p| p as &dyn NixAccessToken,
+                |p| p as &dyn NixAccessToken,
+                |p| p as &dyn NixAccessToken,
+            ),
         }
     }
 
     /// Returns the configured [`AuthPreflight`] providers.
     #[must_use]
     pub fn preflight_providers(&self) -> Vec<&dyn AuthPreflight> {
-        let mut providers: Vec<&dyn AuthPreflight> = Vec::new();
-        for id in &self.capabilities.preflight {
-            match id.as_str() {
-                "env" => {
-                    if let Some(p) = &self.env {
-                        providers.push(p);
-                    }
-                }
-                "secretspec" => {
-                    if let Some(p) = &self.secretspec {
-                        providers.push(p);
-                    }
-                }
-                "none" => providers.push(&self.none),
-                _ => {}
-            }
-        }
-        providers
+        self.collect_providers(
+            &self.capabilities.preflight,
+            |p| p as &dyn AuthPreflight,
+            |p| p as &dyn AuthPreflight,
+            |p| p as &dyn AuthPreflight,
+        )
     }
 }
 
@@ -550,69 +541,19 @@ pub const fn valid_capability_providers() -> &'static [ProviderId] {
 
 #[cfg(test)]
 mod tests {
+    use cli_auth_traits::testing::{EffectEvent, FakeEffects};
+
     use super::*;
-    use std::cell::RefCell;
-
-    struct RecordingEffects {
-        files: BTreeMap<PathBuf, String>,
-        events: RefCell<Vec<String>>,
-        cache: BTreeMap<Plan, SecretString>,
-        token_response: String,
-    }
-
-    impl Probe for RecordingEffects {
-        fn read_to_string(&self, path: &Path) -> Option<String> {
-            self.files.get(path).cloned()
-        }
-
-        fn is_file(&self, path: &Path) -> bool {
-            self.files.contains_key(path)
-        }
-
-        fn is_socket(&self, _path: &Path) -> bool {
-            false
-        }
-
-        fn command_on_path(&self, _program: &str) -> bool {
-            true
-        }
-    }
-
-    impl Effects for RecordingEffects {
-        fn capture(&mut self, cmd: &CommandSpec) -> Result<SecretString, AuthError> {
-            self.events
-                .borrow_mut()
-                .push(format!("capture:{}", cmd.program.to_string_lossy()));
-            Ok(SecretString::from(self.token_response.clone()))
-        }
-
-        fn notice(&mut self, line: &str) {
-            self.events.borrow_mut().push(format!("notice:{line}"));
-        }
-
-        fn cached(&mut self, plan: &Plan) -> Option<SecretString> {
-            self.cache.get(plan).cloned()
-        }
-
-        fn remember(&mut self, plan: &Plan, secret: &SecretString) {
-            self.cache.insert(plan.clone(), secret.clone());
-        }
-    }
 
     #[test]
     fn notice_is_emitted_before_secretspec_capture_and_memoized_once() {
-        let manifest_path = PathBuf::from("/work/secretspec.toml");
-        let mut files = BTreeMap::new();
-        files.insert(
-            manifest_path,
-            "[profiles.default]\nGITHUB_TOKEN = { description = \"test\" }\n".to_owned(),
-        );
-        let mut fx = RecordingEffects {
-            files,
-            events: RefCell::new(Vec::new()),
-            cache: BTreeMap::new(),
-            token_response: "ghs_test_secret_token\n".to_owned(),
-        };
+        let mut fx = FakeEffects::new()
+            .with_file(
+                "/work/secretspec.toml",
+                "[profiles.default]\nGITHUB_TOKEN = { description = \"test\" }\n",
+            )
+            .with_command("secretspec")
+            .with_capture_ok("ghs_test_secret_token\n");
 
         let env = BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]);
         let loaded = load_auth_config("/home/tester", &env, None, None, &[]);
@@ -642,20 +583,21 @@ mod tests {
         );
 
         // Notice fires BEFORE capture, and memoization prevents a second capture.
-        let events = fx.events.borrow();
-        assert_eq!(events.len(), 2, "events: {events:?}");
-        assert!(events[0].starts_with("notice:auth: reading GITHUB_TOKEN via secretspec"));
-        assert_eq!(events[1], "capture:secretspec");
+        assert_eq!(fx.events.len(), 2, "events: {:?}", fx.events);
+        assert!(matches!(
+            &fx.events[0],
+            EffectEvent::Notice(line) if line.starts_with("auth: reading GITHUB_TOKEN via secretspec")
+        ));
+        assert!(matches!(
+            &fx.events[1],
+            EffectEvent::Capture(argv) if argv.first().map(String::as_str) == Some("secretspec")
+        ));
+        assert_eq!(fx.capture_count(), 1);
     }
 
     #[test]
     fn missing_credentials_without_none_plugin_fails_closed() {
-        let mut fx = RecordingEffects {
-            files: BTreeMap::new(),
-            events: RefCell::new(Vec::new()),
-            cache: BTreeMap::new(),
-            token_response: String::new(),
-        };
+        let mut fx = FakeEffects::new().with_command("secretspec");
         let env = BTreeMap::new();
         let Ok(loaded) = load_auth_config("/home/tester", &env, None, None, &[]) else {
             return;
@@ -676,12 +618,7 @@ mod tests {
 
     #[test]
     fn explicit_none_plugin_allows_anonymous_run_and_strips_tokens() {
-        let mut fx = RecordingEffects {
-            files: BTreeMap::new(),
-            events: RefCell::new(Vec::new()),
-            cache: BTreeMap::new(),
-            token_response: String::new(),
-        };
+        let mut fx = FakeEffects::new().with_command("secretspec");
         let env = BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]);
         let sets = vec![
             "capabilities.child-credentials=[none]".to_owned(),

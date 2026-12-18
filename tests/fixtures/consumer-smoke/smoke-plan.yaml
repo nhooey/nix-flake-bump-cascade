@@ -1,0 +1,14 @@
+name: smoke-test
+repositories:
+  octo/lib:
+    checkout: __LIB_CHECKOUT__
+    default-branch: main
+  octo/consumer-a:
+    checkout: __CONSUMER_A_CHECKOUT__
+    default-branch: main
+  octo/consumer-b:
+    checkout: __CONSUMER_B_CHECKOUT__
+    default-branch: main
+  octo/unrelated:
+    checkout: __UNRELATED_CHECKOUT__
+    default-branch: main

@@ -1,0 +1,9 @@
+name: extra-locks-test
+flakes:
+  default: [".", dev]
+repositories:
+  octo/app:
+    checkout: ./app
+    default-branch: main
+    extra-locks:
+      - templates/rust/flake.lock

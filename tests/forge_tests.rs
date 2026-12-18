@@ -1,9 +1,13 @@
+mod common;
+#[path = "common/exec.rs"]
+mod exec;
+#[path = "common/live_plan.rs"]
+mod live_plan;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use nix_flake_bump_cascade::cli;
 use nix_flake_bump_cascade::forge::{self, ForgeApi};
 use nix_flake_bump_cascade::plan::{EffectivePlan, EffectivePlanInput, Layer, parse_yaml};
 use nix_flake_bump_cascade::plan_files;
@@ -71,21 +75,29 @@ fn build_plan(yaml: &str) -> Option<EffectivePlan> {
     eff.ok()
 }
 
-fn write_executable(path: &Path, content: &str) {
-    assert!(fs::write(path, content).is_ok());
-    let perms = fs::Permissions::from_mode(0o755);
-    assert!(fs::set_permissions(path, perms).is_ok());
+fn run_anonymous_cli(
+    subcommand_args: &[&str],
+    root: &Path,
+    env: &BTreeMap<String, String>,
+) -> nix_flake_bump_cascade::cli::CliOutput {
+    let mut args = vec![
+        "--set",
+        "capabilities.child-credentials=[none]",
+        "--set",
+        "capabilities.nix-access-token=[none]",
+    ];
+    args.extend_from_slice(subcommand_args);
+    common::run_cli(&args, root, root, env)
 }
 
 #[test]
 fn take_snapshot_collects_tips_locks_extra_refs_and_compares() {
-    let Some(plan) = build_plan(include_str!("../tests/fixtures/forge/live-plan.yaml")) else {
+    let Some(plan) = build_plan(include_str!("fixtures/forge/live-plan.yaml")) else {
         return;
     };
 
     let leaf_release_tip = "dddddddddddddddddddddddddddddddddddddddd";
-    let api =
-        FakeForge::from_json_fixture(include_str!("../tests/fixtures/forge/live-responses.json"));
+    let api = FakeForge::from_json_fixture(include_str!("fixtures/forge/live-responses.json"));
 
     let snap = forge::take_snapshot_with(&plan, &api);
     assert!(snap.is_ok(), "take_snapshot_with failed: {snap:?}");
@@ -108,24 +120,22 @@ fn take_snapshot_collects_tips_locks_extra_refs_and_compares() {
 
 #[test]
 fn take_snapshot_handles_unrelated_history_on_renamed_repo() {
-    let Some(plan) = build_plan(include_str!("../tests/fixtures/forge/rename-plan.yaml")) else {
+    let Some(plan) = build_plan(include_str!("fixtures/forge/rename-plan.yaml")) else {
         return;
     };
 
     let new_tip = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let old_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    let api = FakeForge::from_json_fixture(include_str!(
-        "../tests/fixtures/forge/rename-responses.json"
-    ))
-    .on_err(
-        &format!("repos/octo/new-leaf/compare/{old_rev}...{new_tip}"),
-        "404 Not Found",
-    )
-    .on_err(
-        &format!("repos/octo/old-leaf/compare/{old_rev}...{new_tip}"),
-        "404 Not Found",
-    );
+    let api = FakeForge::from_json_fixture(include_str!("fixtures/forge/rename-responses.json"))
+        .on_err(
+            &format!("repos/octo/new-leaf/compare/{old_rev}...{new_tip}"),
+            "404 Not Found",
+        )
+        .on_err(
+            &format!("repos/octo/old-leaf/compare/{old_rev}...{new_tip}"),
+            "404 Not Found",
+        );
 
     let snap = forge::take_snapshot_with(&plan, &api);
     assert!(snap.is_ok(), "take_snapshot_with failed: {snap:?}");
@@ -140,51 +150,26 @@ fn take_snapshot_handles_unrelated_history_on_renamed_repo() {
 
 #[test]
 fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
-    let dir = TempDir::new().ok();
-    let Some(dir) = dir else {
+    let Some(dir) = TempDir::new().ok() else {
         return;
     };
     let root = dir.path();
-
-    let leaf_checkout = root.join("checkouts/leaf");
-    let consumer_checkout = root.join("checkouts/consumer");
-    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
-    assert!(fs::create_dir_all(&consumer_checkout).is_ok());
-
-    let plan_path = root.join("plan.yaml");
-    let plan_yaml = include_str!("../tests/fixtures/forge/live-cli-plan.yaml")
-        .replace("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy())
-        .replace(
-            "__CONSUMER_CHECKOUT__",
-            &consumer_checkout.to_string_lossy(),
-        );
-    assert!(fs::write(&plan_path, plan_yaml).is_ok());
+    let (plan_path, _, _) = live_plan::setup_live_cli_plan(root);
+    let plan_str = plan_path.to_string_lossy().into_owned();
 
     let bin_dir = root.join("bin");
     assert!(fs::create_dir_all(&bin_dir).is_ok());
     let gh_stub = bin_dir.join("gh");
     let gh_log = root.join("gh-calls.log");
     let gh_responses = root.join("gh-stub-responses.json");
-    assert!(
-        fs::write(
-            &gh_responses,
-            include_str!("../tests/fixtures/forge/gh-stub-responses.json")
-        )
-        .is_ok()
+    common::write_text(
+        &gh_responses,
+        include_str!("fixtures/forge/gh-stub-responses.json"),
     );
-
-    // Stubbed `gh` answering `gh api` endpoints for octo/leaf and octo/consumer.
-    write_executable(&gh_stub, include_str!("../tests/fixtures/forge/gh-stub.sh"));
+    exec::write_executable(&gh_stub, include_str!("fixtures/forge/gh-stub.sh"));
 
     let env = BTreeMap::from([
-        (
-            "PATH".to_owned(),
-            format!(
-                "{}:{}",
-                bin_dir.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        ),
+        ("PATH".to_owned(), exec::prepend_path(&bin_dir)),
         (
             "GH_STUB_LOG".to_owned(),
             gh_log.to_string_lossy().into_owned(),
@@ -199,18 +184,8 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
         ),
     ]);
 
-    // 1. `plan` without `--snapshot` and without credentials fails closed unless `[none]` is set
-    let unauth_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    // 1. `plan` without `--snapshot` and without credentials fails closed unless `[none]` is set.
+    let unauth_out = common::run_cli(&["plan", "--plan", &plan_str], root, root, &env);
     assert_eq!(unauth_out.exit_code, 1, "stderr: {}", unauth_out.stderr);
     assert!(
         unauth_out.stderr.contains("no provider can serve"),
@@ -218,93 +193,32 @@ fn cli_plan_run_dry_run_and_verify_fetch_live_snapshot_when_omitted() {
         unauth_out.stderr
     );
 
-    // 2. `plan` without `--snapshot` with explicit `[none]`
-    let plan_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--set".to_owned(),
-            "capabilities.child-credentials=[none]".to_owned(),
-            "--set".to_owned(),
-            "capabilities.nix-access-token=[none]".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    // 2. `plan` without `--snapshot` with explicit `[none]`.
+    let plan_out = run_anonymous_cli(&["plan", "--plan", &plan_str], root, &env);
     assert_eq!(plan_out.exit_code, 0, "stderr: {}", plan_out.stderr);
     assert!(plan_out.stdout.contains("octo/consumer~1"));
 
-    // 3. `run --dry-run` without `--snapshot` with explicit `[none]`
-    let run_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--set".to_owned(),
-            "capabilities.child-credentials=[none]".to_owned(),
-            "--set".to_owned(),
-            "capabilities.nix-access-token=[none]".to_owned(),
-            "run".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-            "--dry-run".to_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    // 3. `run --dry-run` without `--snapshot` with explicit `[none]`.
+    let run_out = run_anonymous_cli(&["run", "--plan", &plan_str, "--dry-run"], root, &env);
     assert_eq!(run_out.exit_code, 0, "stderr: {}", run_out.stderr);
     assert!(run_out.stdout.contains("octo/consumer~1"));
 
-    // 4. `verify` without `--snapshot` exits 1 when behind
-    let verify_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--set".to_owned(),
-            "capabilities.child-credentials=[none]".to_owned(),
-            "--set".to_owned(),
-            "capabilities.nix-access-token=[none]".to_owned(),
-            "verify".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &env,
-    );
+    // 4. `verify` without `--snapshot` exits 1 when behind.
+    let verify_out = run_anonymous_cli(&["verify", "--plan", &plan_str], root, &env);
     assert_eq!(verify_out.exit_code, 1, "stderr: {}", verify_out.stderr);
     assert!(verify_out.stdout.contains("octo/consumer~1"));
 
-    // 5. Failing `gh` exits 1 with clear runtime error
+    // 5. Failing `gh` exits 1 with clear runtime error.
     let failing_gh = bin_dir.join("gh-fail");
-    write_executable(
-        &failing_gh,
-        include_str!("../tests/fixtures/forge/gh-fail.sh"),
-    );
+    exec::write_executable(&failing_gh, include_str!("fixtures/forge/gh-fail.sh"));
     let fail_env = BTreeMap::from([(
         "GH_BIN".to_owned(),
         failing_gh.to_string_lossy().into_owned(),
     )]);
-    let fail_out = cli::run_with_context(
-        &[
-            "nix-flake-bump-cascade".to_owned(),
-            "--set".to_owned(),
-            "capabilities.child-credentials=[none]".to_owned(),
-            "--set".to_owned(),
-            "capabilities.nix-access-token=[none]".to_owned(),
-            "plan".to_owned(),
-            "--plan".to_owned(),
-            plan_path.to_string_lossy().into_owned(),
-        ],
-        &root.to_string_lossy(),
-        &root.to_string_lossy(),
-        &fail_env,
-    );
+    let fail_out = run_anonymous_cli(&["plan", "--plan", &plan_str], root, &fail_env);
     assert_eq!(fail_out.exit_code, 1);
     assert!(fail_out.stderr.contains("auth required"));
 
-    // Verify stubbed `gh` was actually invoked with `api`
     let calls = fs::read_to_string(&gh_log).unwrap_or_default();
     assert!(calls.contains("api repos/octo/leaf/commits/main"));
     assert!(calls.contains("Accept: application/vnd.github.raw+json"));
