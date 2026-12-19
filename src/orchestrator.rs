@@ -17,6 +17,7 @@ use crate::resource_gate;
 use crate::state_folder::{self, RunFiles};
 use crate::step_states::{self, FoldStep, RunIdentity, StepState};
 use crate::steps::{self, Derivation, Step};
+use crate::subject;
 use crate::template;
 
 /// Result parsed from a `git-marshal sync` invocation.
@@ -204,10 +205,7 @@ fn write_phase_log(files: &RunFiles, step_id: &str, phase: &str, text: &str) -> 
 
 fn render_commit_message(plan: &EffectivePlan, step: &Step) -> String {
     let subject_segs = template::parse(plan.subject_template()).unwrap_or_default();
-    let subject = template::render(
-        &subject_segs,
-        &BTreeMap::from([("inputs".to_owned(), step.inputs.join(", "))]),
-    );
+    let subject = subject::render(&subject_segs, &step.inputs, plan.subject_max_length());
     let body_segs = template::parse(plan.body_template()).unwrap_or_default();
     let body_lines: Vec<String> = step
         .flakes

@@ -140,8 +140,13 @@ pull-request:
   # reads as other refs' names.
   branch: bump-flake-inputs-{name}-{dirs}
   # The commit's subject and the pull request's title, over {inputs}: the
-  # step's input names joined by ", ".
+  # step's input names joined by ", ". When the subject would exceed
+  # `subject-max-length`, {inputs} lists as many leading names as fit followed
+  # by ", and N more", or else only "N flake inputs"; the body still lists
+  # every input.
   subject: Bump {inputs}
+  # The most characters the rendered subject may have.
+  subject-max-length: 72
   # A line of the commit's body for each input, over {input}, its name, {old}
   # and {new}, its locked revisions before and after, and {compare}, the URL
   # comparing them.

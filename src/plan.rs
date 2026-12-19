@@ -1164,6 +1164,7 @@ fn root_schema() -> Schema {
                     Schema::req(SchemaKind::Template(&["name", "step", "dirs", "inputs"])),
                 ),
                 ("subject", Schema::req(SchemaKind::Template(&["inputs"]))),
+                ("subject-max-length", Schema::req(SchemaKind::PositiveInt)),
                 (
                     "body",
                     Schema::req(SchemaKind::Template(&["input", "old", "new", "compare"])),
@@ -2582,6 +2583,16 @@ impl EffectivePlan {
             .get_path(&["pull-request", "subject"])
             .and_then(YamlValue::as_str)
             .unwrap_or("Bump {inputs}")
+    }
+
+    pub fn subject_max_length(&self) -> usize {
+        match self
+            .config
+            .get_path(&["pull-request", "subject-max-length"])
+        {
+            Some(YamlValue::Int(n)) if *n > 0 => usize::try_from(*n).unwrap_or(72),
+            _ => 72,
+        }
     }
 
     pub fn body_template(&self) -> &str {

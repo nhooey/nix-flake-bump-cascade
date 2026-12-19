@@ -15,6 +15,7 @@ The program, `nix-flake-bump-cascade`, is a compiled Rust CLI structured as a pu
   - `forge.rs`: live GitHub forge snapshot reader backed by `gh api` (repository tips, recursive `flake.lock` discovery and decoding, non-default refs, and compares) separated behind the `ForgeApi` trait.
   - `lock.rs`: reads `flake.lock` JSON through each node's `inputs`, skipping `follows` paths, validating structure, and traversing transitive nodes depth-first.
   - `template.rs`: parses and renders `{field}` plan templates with `{{` / `}}` literal braces.
+  - `subject.rs`: pure commit subject (and so pull request title) rendering that keeps the full `{inputs}` list within `pull-request.subject-max-length` characters (72 by default), otherwise lists as many leading names as fit followed by `, and N more`, and otherwise falls back to `N flake inputs`.
   - `plan.rs`: pure plan schema, strict YAML parsing (`serde_yaml_ng` with hygiene checks rejecting anchors, aliases, tags, merge keys, duplicate keys, complex keys, and multi-document streams), layer merging over shipped defaults, validation, and step branch clash checks.
   - `plan_files.rs`: reads embedded `config/defaults.yaml`, optional XDG user `config.yaml` via `cli-plugin-config`, the plan file, any `repositories-from` manifest file, and `NIX_FLAKE_BUMP_CASCADE__*` env / `--set` CLI overrides.
   - `steps.rs`: pure DAG derivation of cascade steps, leaves-first topological rounds, cut edges, unreachable transitive nodes, SCC cycle diagnostics, target resolution, and human/JSON rendering.
