@@ -17,4 +17,5 @@ pub mod resource_gate;
 pub mod state_folder;
 pub mod step_states;
 pub mod steps;
+pub mod subject;
 pub mod template;
