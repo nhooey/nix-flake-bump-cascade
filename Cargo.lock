@@ -431,6 +431,7 @@ dependencies = [
  "cli-plugin-config",
  "cli-plugin-env",
  "cli-plugin-secretspec",
+ "etcetera",
  "jiff",
  "secrecy",
  "serde",

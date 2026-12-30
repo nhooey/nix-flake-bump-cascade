@@ -28,15 +28,16 @@ cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39
 cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 cli-plugin-env = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
 cli-plugin-secretspec = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742" }
+etcetera = "0.8"
 jiff = { version = "0.2", features = ["serde"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tempfile = "3"
 thiserror = "2"
 url = "2"
 
 [dev-dependencies]
 cli-auth-traits = { git = "https://github.com/nhooey/cli-plugins.git", rev = "39f5b37e0c4533a5a97b4aad6ed7f86daff03742", features = ["testing"] }
-tempfile = "3"

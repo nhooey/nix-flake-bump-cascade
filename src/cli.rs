@@ -17,6 +17,7 @@ use crate::journal;
 use crate::orchestrator;
 use crate::plan::{self, StepBranchInput};
 use crate::plan_files;
+use crate::progress_sidecar;
 use crate::state_folder;
 use crate::step_states;
 use crate::steps;
@@ -741,7 +742,8 @@ fn run_with_notice_sink<W: Write>(
                 Ok(loaded) => loaded,
                 Err(out) => return out,
             };
-            let request = orchestrator::RunRequest::new(
+            let sidecar_dir = progress_sidecar::agent_runs_dir_from_env(env);
+            let mut request = orchestrator::RunRequest::new(
                 &effective,
                 &plan_file,
                 &inputs.snapshot,
@@ -753,6 +755,9 @@ fn run_with_notice_sink<W: Write>(
             .with_merge(merge)
             .with_dry_run(dry_run)
             .with_child_env(&inputs.online_env);
+            if let Some(ref dir) = sidecar_dir {
+                request = request.with_sidecar_dir(dir);
+            }
             let outcome = orchestrator::run_cascade(&request);
             CliOutput {
                 exit_code: outcome.exit_code,
