@@ -9,6 +9,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
+use crate::clojure_deps;
 use crate::consumers;
 use crate::convergence::PinMap;
 use crate::journal;
@@ -556,12 +557,17 @@ pub fn execute_step_with_env(
     // 2. update phase
     record_phase_started(files, &step.id, "update", me, Some(&worktree))?;
     let mut update_output = String::new();
+    let mut extra_stage_paths: Vec<String> = Vec::new();
     for sf in &step.flakes {
         let flake_dir = if sf.dir == "." {
             worktree.clone()
         } else {
             worktree.join(&sf.dir)
         };
+        let lock_path = flake_dir.join("flake.lock");
+        let before_lock: Option<Value> = fs::read_to_string(&lock_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
         let mut args: Vec<String> = vec![
             "flake".to_owned(),
             "update".to_owned(),
@@ -588,6 +594,26 @@ pub fn execute_step_with_env(
                     return Err(fail_phase(files, &step.id, "update", "update", msg));
                 }
                 update_output.push_str(&out);
+                if let Some(after_lock) = fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    match clojure_deps::sync_clojure_deps(
+                        &worktree,
+                        &flake_dir,
+                        before_lock.as_ref(),
+                        &after_lock,
+                        &batch_child_env,
+                    ) {
+                        Ok(sync_res) => {
+                            update_output.push_str(&sync_res.log);
+                            extra_stage_paths.extend(sync_res.modified_files);
+                        }
+                        Err(err) => {
+                            return Err(fail_phase(files, &step.id, "update", "update", err));
+                        }
+                    }
+                }
             }
             Err(err) => {
                 return Err(fail_phase(files, &step.id, "update", "update", err));
@@ -638,7 +664,7 @@ pub fn execute_step_with_env(
 
     // 4. commit phase
     record_phase_started(files, &step.id, "commit", me, Some(&worktree))?;
-    let lock_paths: Vec<String> = step
+    let mut stage_paths: Vec<String> = step
         .flakes
         .iter()
         .map(|sf| {
@@ -649,8 +675,13 @@ pub fn execute_step_with_env(
             }
         })
         .collect();
+    for extra in extra_stage_paths {
+        if !stage_paths.contains(&extra) {
+            stage_paths.push(extra);
+        }
+    }
     let mut add_args: Vec<&str> = vec!["add", "--"];
-    for p in &lock_paths {
+    for p in &stage_paths {
         add_args.push(p.as_str());
     }
     if let Err(err) = run_cmd_capture("git", &add_args, &worktree) {

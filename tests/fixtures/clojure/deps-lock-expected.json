@@ -1,0 +1,25 @@
+{
+  "lock-version": 5,
+  "git-deps": [
+    {
+      "lib": "io.github.octo/widgets",
+      "url": "https://github.com/octo/widgets.git",
+      "rev": "2222222222222222222222222222222222222222",
+      "git-dir": "https/github.com/octo/widgets",
+      "hash": "sha256-WIDGETS-NEW="
+    },
+    {
+      "lib": "io.github.octo/gears",
+      "rev": "4444444444444444444444444444444444444444",
+      "git-dir": "https/github.com/octo/gears",
+      "hash": "sha256-GEARS-NEW="
+    }
+  ],
+  "mvn-deps": [
+    {
+      "mvn-path": "org/clojure/clojure/1.12.8/clojure-1.12.8.jar",
+      "mvn-repo": "https://repo1.maven.org/maven2/",
+      "hash": "sha256-CLJ="
+    }
+  ]
+}
