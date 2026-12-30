@@ -71,9 +71,19 @@
             version = crateVersion;
             extraFilesets = [
               ./config
+              ./scripts
               ./tests/fixtures
             ];
             extraPackageArgs = {
+              nativeBuildInputs = [ pkgs.makeWrapper ];
+              postInstall = ''
+                install -Dm644 ${./scripts/sync-clj-git-deps.bb} \
+                  "$out/share/nix-flake-bump-cascade/sync-clj-git-deps.bb"
+                wrapProgram "$out/bin/nix-flake-bump-cascade" \
+                  --set-default NIX_FLAKE_BUMP_CASCADE_SYNC_CLJ_SCRIPT \
+                    "$out/share/nix-flake-bump-cascade/sync-clj-git-deps.bb" \
+                  --suffix PATH : "${lib.makeBinPath [ pkgs.babashka ]}"
+              '';
               meta = {
                 description = "Flake-input bump cascade DAG orchestrator across Nix repositories";
                 license = lib.licenses.mit;
@@ -82,6 +92,7 @@
             };
             extraNextestArgs = {
               nativeCheckInputs = [
+                pkgs.babashka
                 pkgs.git
                 pkgs.jq
                 (pkgs.lib.getBin pkgs.nix)

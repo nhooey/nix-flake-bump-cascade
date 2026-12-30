@@ -61,6 +61,7 @@
         name = "nix-flake-bump-cascade-dev";
         motd = "Entered nix-flake-bump-cascade-dev (run 'menu' for commands).";
         packages = [
+          pkgs.babashka
           pkgs.cargo
           pkgs.cargo-nextest
           pkgs.clippy

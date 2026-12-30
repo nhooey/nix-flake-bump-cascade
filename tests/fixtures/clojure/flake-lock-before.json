@@ -1,0 +1,58 @@
+{
+  "nodes": {
+    "root": {
+      "inputs": {
+        "gears": "gears",
+        "nixpkgs": "nixpkgs",
+        "widgets": "widgets"
+      }
+    },
+    "gears": {
+      "original": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "gears"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "gears",
+        "rev": "3333333333333333333333333333333333333333",
+        "lastModified": 1700000000,
+        "narHash": "sha256-GEARS-OLD="
+      }
+    },
+    "nixpkgs": {
+      "original": {
+        "type": "github",
+        "owner": "NixOS",
+        "repo": "nixpkgs"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "9999999999999999999999999999999999999999",
+        "lastModified": 1700000000,
+        "narHash": "sha256-NIXPKGS="
+      }
+    },
+    "widgets": {
+      "original": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "widgets"
+      },
+      "locked": {
+        "type": "github",
+        "owner": "octo",
+        "repo": "widgets",
+        "rev": "1111111111111111111111111111111111111111",
+        "lastModified": 1700000000,
+        "narHash": "sha256-WIDGETS-OLD="
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

@@ -1,0 +1,37 @@
+;; Top-level comment must survive verbatim.
+{:paths ["src" "resources"]
+
+ :deps
+ {org.clojure/clojure {:mvn/version "1.12.8"}
+  ;; Explicit HTTPS Git URL with aligned formatting.
+  io.github.octo/widgets {:git/url "https://github.com/octo/widgets.git"
+                          :git/sha "2222222222222222222222222222222222222222"}
+  ;; Explicit SCP Git URL.
+  custom/widgets-scp {:git/url "git@github.com:Octo/Widgets.git"
+                      :git/sha "2222222222222222222222222222222222222222"}
+  ;; Inferred io.github.<owner>/<repo> coordinate with no :git/url.
+  io.github.octo/gears {:git/sha "4444444444444444444444444444444444444444"}
+  ;; Explicit non-GitHub URL overrides io.github symbol inference and stays untouched.
+  io.github.octo/widgets-mirror {:git/url "https://gitlab.com/octo/widgets.git"
+                                 :git/sha "1111111111111111111111111111111111111111"}
+  #_disabled/dep #_{:git/url "https://github.com/octo/widgets.git"
+                    :git/sha "1111111111111111111111111111111111111111"}
+  local/helper {:local/root "../helper"}}
+
+ ;; Keep alias comments intact.
+ :aliases
+ {:dev
+  {:extra-deps
+   {nrepl/nrepl {:mvn/version "1.8.0"}
+    io.github.octo/gears {:git/sha "4444444444444444444444444444444444444444"}}
+   :main-opts []}
+
+  :alt
+  {:replace-deps
+   {custom/widgets-ssh {:git/url "ssh://git@github.com/octo/widgets.git"
+                        :git/sha "2222222222222222222222222222222222222222"}}}
+
+  :pin
+  {:override-deps
+   {io.github.octo/widgets {:git/url "https://github.com/octo/widgets.git"
+                            :git/sha "2222222222222222222222222222222222222222"}}}}}

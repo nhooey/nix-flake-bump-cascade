@@ -1,0 +1,13 @@
+name: clj-sync
+repositories:
+  octo/widgets:
+    checkout: __WIDGETS_CHECKOUT__
+    default-branch: main
+  octo/gears:
+    checkout: __GEARS_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main
+check:
+  default: "true"
