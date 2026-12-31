@@ -12,11 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
+use serde_json::ser::Formatter;
 use serde_json::{Value, json};
 
 use crate::flake_ref;
@@ -72,6 +73,33 @@ pub struct ClojureSyncResult {
 
 impl ClojureSyncResult {
     /// Returns an empty no-op synchronization result.
+    #[must_use]
+    pub fn noop() -> Self {
+        Self::default()
+    }
+}
+
+/// Machine-readable JSON summary printed by the `sync-clojure-deps` CLI subcommand.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectClojureSyncReport {
+    pub changed: bool,
+    pub deps_edn_changed: bool,
+    pub deps_lock_changed: bool,
+    pub updated: Vec<DepsEdnUpdate>,
+    pub updated_lock_repos: Vec<String>,
+}
+
+/// Full outcome returned by [`sync_project_clojure_deps`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectClojureSyncOutcome {
+    pub report: ProjectClojureSyncReport,
+    pub modified_files: Vec<String>,
+    pub log: String,
+    pub warnings: Vec<String>,
+}
+
+impl ProjectClojureSyncOutcome {
+    /// Returns an empty no-op project sync outcome.
     #[must_use]
     pub fn noop() -> Self {
         Self::default()
@@ -179,6 +207,26 @@ pub fn bumped_github_inputs(
         }
     }
     bumped
+}
+
+/// Returns every direct GitHub flake input in `after_lock` as a sync candidate
+/// (with `old_rev: None`), keyed by lowercased `owner/repo`.
+pub fn all_github_inputs(after_lock: &Value) -> BTreeMap<String, BumpedInput> {
+    bumped_github_inputs(&json!({}), after_lock)
+}
+
+/// Parses optional previous `flake.lock` JSON text, treating empty or
+/// whitespace-only input cleanly as no prior lock (`Ok(None)`).
+pub fn parse_optional_before_lock(raw: &str) -> Result<Option<Value>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let val: Value =
+        serde_json::from_str(raw).map_err(|e| format!("before-lock isn't valid JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("before-lock JSON root value must be an object".to_owned());
+    }
+    Ok(Some(val))
 }
 
 /// Synchronizes `git-deps[].{rev,hash}` entries in a `clj-nix` `deps-lock.json`
@@ -452,42 +500,131 @@ fn run_deps_lock_cmd(flake_dir: &Path, child_env: &BTreeMap<String, String>) -> 
     }
 }
 
+/// Custom `serde_json` formatter matching `clj-nix` `deps-lock` output:
+/// 2-space indentation for non-empty arrays/objects and compact `[]` / `{}`
+/// for empty collections.
+struct CompactEmptyPrettyFormatter {
+    current_indent: usize,
+    has_value: bool,
+}
+
+impl CompactEmptyPrettyFormatter {
+    const INDENT: &'static [u8] = b"  ";
+
+    fn new() -> Self {
+        Self {
+            current_indent: 0,
+            has_value: false,
+        }
+    }
+
+    fn write_indent<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        for _ in 0..self.current_indent {
+            writer.write_all(Self::INDENT)?;
+        }
+        Ok(())
+    }
+}
+
+impl Formatter for CompactEmptyPrettyFormatter {
+    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.current_indent += 1;
+        self.has_value = false;
+        writer.write_all(b"[")
+    }
+
+    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.current_indent = self.current_indent.saturating_sub(1);
+        if self.has_value {
+            writer.write_all(b"\n")?;
+            self.write_indent(writer)?;
+        }
+        writer.write_all(b"]")
+    }
+
+    fn begin_array_value<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        writer.write_all(if first { b"\n" } else { b",\n" })?;
+        self.write_indent(writer)
+    }
+
+    fn end_array_value<W: Write + ?Sized>(&mut self, _writer: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+
+    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.current_indent += 1;
+        self.has_value = false;
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.current_indent = self.current_indent.saturating_sub(1);
+        if self.has_value {
+            writer.write_all(b"\n")?;
+            self.write_indent(writer)?;
+        }
+        writer.write_all(b"}")
+    }
+
+    fn begin_object_key<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        writer.write_all(if first { b"\n" } else { b",\n" })?;
+        self.write_indent(writer)
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn end_object_value<W: Write + ?Sized>(&mut self, _writer: &mut W) -> io::Result<()> {
+        self.has_value = true;
+        Ok(())
+    }
+}
+
+/// Formats a `deps-lock.json` JSON value with 2-space indentation, compact
+/// `[]` / `{}` empty collections, and a trailing newline.
+pub fn format_deps_lock_json(value: &Value) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut serializer =
+        serde_json::Serializer::with_formatter(&mut buf, CompactEmptyPrettyFormatter::new());
+    value
+        .serialize(&mut serializer)
+        .map_err(|e| format!("failed to serialize deps-lock.json: {e}"))?;
+    buf.push(b'\n');
+    String::from_utf8(buf).map_err(|e| format!("deps-lock.json output was not UTF-8: {e}"))
+}
+
 fn write_deps_lock_json(path: &Path, value: &Value) -> Result<(), String> {
-    let mut rendered = serde_json::to_string_pretty(value)
+    let rendered = format_deps_lock_json(value)
         .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
-    rendered.push('\n');
     fs::write(path, rendered).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
-/// Synchronizes `deps.edn` and optional `deps-lock.json` inside `flake_dir`
-/// against GitHub flake inputs that changed between `before_lock` and
-/// `after_lock`.
-///
-/// Repositories without `deps.edn` or without bumped GitHub inputs are
-/// zero-overhead no-ops.
-pub fn sync_clojure_deps(
+fn sync_clojure_deps_with_updates(
     worktree: &Path,
-    flake_dir: &Path,
-    before_lock: Option<&Value>,
-    after_lock: &Value,
+    project_dir: &Path,
+    updates: &BTreeMap<String, BumpedInput>,
     child_env: &BTreeMap<String, String>,
-) -> Result<ClojureSyncResult, String> {
-    let deps_edn_path = flake_dir.join("deps.edn");
-    if !deps_edn_path.is_file() {
-        return Ok(ClojureSyncResult::noop());
-    }
-    let Some(before) = before_lock else {
-        return Ok(ClojureSyncResult::noop());
-    };
-    let bumped = bumped_github_inputs(before, after_lock);
-    if bumped.is_empty() {
-        return Ok(ClojureSyncResult::noop());
+) -> Result<ProjectClojureSyncOutcome, String> {
+    let deps_edn_path = project_dir.join("deps.edn");
+    if !deps_edn_path.is_file() || updates.is_empty() {
+        return Ok(ProjectClojureSyncOutcome::noop());
     }
 
     let mut modified_files: BTreeSet<String> = BTreeSet::new();
     let mut log = String::new();
+    let mut warnings = Vec::new();
 
-    let edn_res = run_deps_edn_sync(&deps_edn_path, &bumped, child_env)?;
+    let edn_res = run_deps_edn_sync(&deps_edn_path, updates, child_env)?;
     let mut matched_repos: BTreeSet<String> = BTreeSet::new();
     for upd in &edn_res.updated {
         matched_repos.insert(upd.repository.clone());
@@ -504,24 +641,27 @@ pub fn sync_clojure_deps(
         modified_files.insert(relative_forward_slash(worktree, &deps_edn_path));
     }
 
-    let deps_lock_path = flake_dir.join("deps-lock.json");
+    let mut deps_lock_changed = false;
+    let mut updated_lock_repos = Vec::new();
+
+    let deps_lock_path = project_dir.join("deps-lock.json");
     if deps_lock_path.is_file() {
         let original_bytes = fs::read_to_string(&deps_lock_path)
             .map_err(|e| format!("failed to read {}: {e}", deps_lock_path.display()))?;
         let lock_val: Value = serde_json::from_str(&original_bytes)
             .map_err(|e| format!("failed to parse {}: {e}", deps_lock_path.display()))?;
-        matched_repos.extend(matched_repos_in_deps_lock(&lock_val, &bumped));
+        matched_repos.extend(matched_repos_in_deps_lock(&lock_val, updates));
 
         if !matched_repos.is_empty() {
             let mut ran_deps_lock = false;
             if find_in_path("deps-lock", child_env).is_some() {
                 let upstream_changed = matched_repos.iter().any(|repo| {
-                    bumped
+                    updates
                         .get(repo)
                         .is_some_and(|inp| upstream_deps_edn_changed(inp, child_env))
                 });
                 if upstream_changed {
-                    match run_deps_lock_cmd(flake_dir, child_env) {
+                    match run_deps_lock_cmd(project_dir, child_env) {
                         Ok(()) => {
                             ran_deps_lock = true;
                             modified_files
@@ -532,9 +672,12 @@ pub fn sync_clojure_deps(
                             ));
                         }
                         Err(err) => {
-                            log.push_str(&format!(
-                                "clojure-sync: deps-lock failed ({err}); falling back to offline JSON sync\n"
-                            ));
+                            let msg = format!(
+                                "clojure-sync: deps-lock failed ({err}); falling back to offline JSON sync"
+                            );
+                            log.push_str(&msg);
+                            log.push('\n');
+                            warnings.push(msg);
                         }
                     }
                 }
@@ -549,7 +692,7 @@ pub fn sync_clojure_deps(
                 lock_val
             };
 
-            let (synced_val, sync_res) = sync_deps_lock_json(&current_val, &bumped)?;
+            let (synced_val, sync_res) = sync_deps_lock_json(&current_val, updates)?;
             if sync_res.changed {
                 write_deps_lock_json(&deps_lock_path, &synced_val)?;
                 modified_files.insert(relative_forward_slash(worktree, &deps_lock_path));
@@ -559,13 +702,74 @@ pub fn sync_clojure_deps(
                     sync_res.updated_repos.join(", ")
                 ));
             }
+            deps_lock_changed = ran_deps_lock || sync_res.changed;
+            updated_lock_repos = sync_res.updated_repos;
         }
     }
 
-    Ok(ClojureSyncResult {
+    let report = ProjectClojureSyncReport {
+        changed: edn_res.changed || deps_lock_changed,
+        deps_edn_changed: edn_res.changed,
+        deps_lock_changed,
+        updated: edn_res.updated,
+        updated_lock_repos,
+    };
+
+    Ok(ProjectClojureSyncOutcome {
+        report,
         modified_files: modified_files.into_iter().collect(),
         log,
+        warnings,
     })
+}
+
+/// Synchronizes `deps.edn` and optional `deps-lock.json` inside `flake_dir`
+/// against GitHub flake inputs that changed between `before_lock` and
+/// `after_lock`.
+///
+/// Repositories without `deps.edn` or without bumped GitHub inputs are
+/// zero-overhead no-ops.
+pub fn sync_clojure_deps(
+    worktree: &Path,
+    flake_dir: &Path,
+    before_lock: Option<&Value>,
+    after_lock: &Value,
+    child_env: &BTreeMap<String, String>,
+) -> Result<ClojureSyncResult, String> {
+    if !flake_dir.join("deps.edn").is_file() {
+        return Ok(ClojureSyncResult::noop());
+    }
+    let Some(before) = before_lock else {
+        return Ok(ClojureSyncResult::noop());
+    };
+    let bumped = bumped_github_inputs(before, after_lock);
+    let outcome = sync_clojure_deps_with_updates(worktree, flake_dir, &bumped, child_env)?;
+    Ok(ClojureSyncResult {
+        modified_files: outcome.modified_files,
+        log: outcome.log,
+    })
+}
+
+/// Synchronizes `deps.edn` and optional `deps-lock.json` inside `project_dir`
+/// for the standalone `sync-clojure-deps` CLI subcommand.
+///
+/// When `before_lock` is `Some`, only direct GitHub inputs that changed or were
+/// added between `before_lock` and `after_lock` are synced; when `None`, every
+/// direct GitHub input in `after_lock` is treated as a sync candidate.
+pub fn sync_project_clojure_deps(
+    project_dir: &Path,
+    before_lock: Option<&Value>,
+    after_lock: &Value,
+    child_env: &BTreeMap<String, String>,
+) -> Result<ProjectClojureSyncOutcome, String> {
+    if !project_dir.join("deps.edn").is_file() {
+        return Ok(ProjectClojureSyncOutcome::noop());
+    }
+    let updates = match before_lock {
+        Some(before) => bumped_github_inputs(before, after_lock),
+        None => all_github_inputs(after_lock),
+    };
+    sync_clojure_deps_with_updates(project_dir, project_dir, &updates, child_env)
 }
 
 #[cfg(test)]
@@ -740,5 +944,57 @@ mod tests {
                 assert!(res2.updated_repos.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn formats_deps_lock_json_with_compact_empty_collections_key_order_and_trailing_newline() {
+        let raw = r#"{
+  "lock-version": 5,
+  "git-deps": [],
+  "empty-meta": {},
+  "mvn-deps": [
+    {
+      "mvn-path": "org/clojure/clojure/1.12.0/clojure-1.12.0.jar",
+      "mvn-repo": "https://repo1.maven.org/maven2/",
+      "hash": "sha256-CLJ=",
+      "exclusions": [],
+      "extra": {}
+    }
+  ],
+  "nested-empty": [
+    [],
+    {}
+  ]
+}
+"#;
+        let parsed: Result<Value, _> = serde_json::from_str(raw);
+        assert!(parsed.is_ok(), "parse failed: {parsed:?}");
+        if let Ok(val) = parsed {
+            let formatted = format_deps_lock_json(&val);
+            assert_eq!(formatted, Ok(raw.to_owned()));
+        }
+    }
+
+    #[test]
+    fn collects_all_direct_github_inputs_and_parses_optional_before_lock() {
+        let lock = flake_lock_with("2222222222222222222222222222222222222222", "sha256-NEW=");
+        let all = all_github_inputs(&lock);
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all.get("octo/widgets"),
+            Some(&BumpedInput {
+                repository: "octo/widgets".to_owned(),
+                old_rev: None,
+                new_rev: "2222222222222222222222222222222222222222".to_owned(),
+                nar_hash: "sha256-NEW=".to_owned(),
+            })
+        );
+        assert!(all.contains_key("nixos/nixpkgs"));
+
+        assert_eq!(parse_optional_before_lock(""), Ok(None));
+        assert_eq!(parse_optional_before_lock("   \n\t "), Ok(None));
+        assert_eq!(parse_optional_before_lock("{}"), Ok(Some(json!({}))));
+        assert!(parse_optional_before_lock("[]").is_err());
+        assert!(parse_optional_before_lock("{bad").is_err());
     }
 }

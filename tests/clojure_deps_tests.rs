@@ -10,9 +10,11 @@ mod template;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use nix_flake_bump_cascade::cli;
 use nix_flake_bump_cascade::orchestrator::RunRequest;
 use nix_flake_bump_cascade::plan::EffectivePlan;
 use nix_flake_bump_cascade::{clojure_deps, orchestrator, plan_files, state_folder};
@@ -24,6 +26,10 @@ const DEPS_COMMENTED_EXPECTED_EDN: &str =
     include_str!("fixtures/clojure/deps-commented-expected.edn");
 const DEPS_LOCK_JSON: &str = include_str!("fixtures/clojure/deps-lock.json");
 const DEPS_LOCK_EXPECTED_JSON: &str = include_str!("fixtures/clojure/deps-lock-expected.json");
+const DEPS_LOCK_EMPTY_COLLECTIONS_JSON: &str =
+    include_str!("fixtures/clojure/deps-lock-empty-collections.json");
+const DEPS_LOCK_EMPTY_COLLECTIONS_EXPECTED_JSON: &str =
+    include_str!("fixtures/clojure/deps-lock-empty-collections-expected.json");
 const FLAKE_LOCK_BEFORE: &str = include_str!("fixtures/clojure/flake-lock-before.json");
 const FLAKE_LOCK_AFTER: &str = include_str!("fixtures/clojure/flake-lock-after.json");
 const PLAN_YAML: &str = include_str!("fixtures/clojure/plan.yaml");
@@ -86,7 +92,11 @@ fn load_plan_for(root: &Path, plan_path: &Path) -> Option<EffectivePlan> {
 }
 
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").args(args).current_dir(dir).output();
+    let out = Command::new("git")
+        .arg("--git-dir=.")
+        .args(args)
+        .current_dir(dir)
+        .output();
     assert!(out.is_ok(), "git {args:?} failed to spawn");
     let output = out.unwrap_or_else(|_| std::process::exit(1));
     assert!(
@@ -261,6 +271,7 @@ fn cascade_syncs_and_commits_deps_edn_and_deps_lock_alongside_flake_lock() {
         &ws.consumer_bare,
         &["show", &format!("{branch}:deps-lock.json")],
     );
+    assert_eq!(committed_lock, DEPS_LOCK_EXPECTED_JSON);
     let actual_lock: Value = serde_json::from_str(&committed_lock).unwrap_or(Value::Null);
     let expected_lock: Value = serde_json::from_str(DEPS_LOCK_EXPECTED_JSON).unwrap_or(Value::Null);
     assert_eq!(actual_lock, expected_lock);
@@ -430,4 +441,279 @@ fn repos_without_deps_edn_or_matching_coords_are_untouched_noops() {
         fs::read_to_string(&deps_path).unwrap_or_default(),
         unrelated
     );
+}
+
+#[test]
+fn sync_clojure_deps_cli_supports_before_lock_stdin_standalone_noop_and_compact_json() {
+    let Some(dir) = TempDir::new().ok() else {
+        return;
+    };
+    let root = dir.path();
+    let before_path = root.join("flake-before.lock");
+    let after_path = root.join("flake-after.lock");
+    common::write_text(&before_path, FLAKE_LOCK_BEFORE);
+    common::write_text(&after_path, FLAKE_LOCK_AFTER);
+    let env = BTreeMap::new();
+
+    // 1. `--before-lock <path>`: syncs deps.edn and deps-lock.json with verbatim formatting.
+    let proj_before = root.join("proj-before-lock");
+    assert!(fs::create_dir_all(&proj_before).is_ok());
+    common::write_text(&proj_before.join("deps.edn"), DEPS_COMMENTED_EDN);
+    common::write_text(&proj_before.join("deps-lock.json"), DEPS_LOCK_JSON);
+
+    let out_before = common::run_cli(
+        &[
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_before.to_string_lossy(),
+            "--before-lock",
+            &before_path.to_string_lossy(),
+        ],
+        root,
+        root,
+        &env,
+    );
+    assert_eq!(out_before.exit_code, 0, "stderr: {}", out_before.stderr);
+    assert_eq!(
+        out_before.stdout.lines().count(),
+        1,
+        "CLI summary must be single-line JSON: {}",
+        out_before.stdout
+    );
+    let report_before: Result<clojure_deps::ProjectClojureSyncReport, _> =
+        serde_json::from_str(out_before.stdout.trim());
+    assert!(
+        report_before.is_ok(),
+        "invalid JSON report: {}",
+        out_before.stdout
+    );
+    if let Ok(rep) = report_before {
+        assert!(rep.changed);
+        assert!(rep.deps_edn_changed);
+        assert!(rep.deps_lock_changed);
+        assert_eq!(rep.updated.len(), 6);
+        assert_eq!(
+            rep.updated_lock_repos,
+            vec!["octo/gears".to_owned(), "octo/widgets".to_owned()]
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(proj_before.join("deps.edn")).unwrap_or_default(),
+        DEPS_COMMENTED_EXPECTED_EDN
+    );
+    assert_eq!(
+        fs::read_to_string(proj_before.join("deps-lock.json")).unwrap_or_default(),
+        DEPS_LOCK_EXPECTED_JSON
+    );
+
+    // 2. `--before-lock-stdin` (in-process AND subprocess with piped stdin).
+    let proj_stdin = root.join("proj-before-stdin");
+    assert!(fs::create_dir_all(&proj_stdin).is_ok());
+    common::write_text(&proj_stdin.join("deps.edn"), DEPS_COMMENTED_EDN);
+    common::write_text(&proj_stdin.join("deps-lock.json"), DEPS_LOCK_JSON);
+
+    let argv_stdin: Vec<String> = vec![
+        "nix-flake-bump-cascade".to_owned(),
+        "sync-clojure-deps".to_owned(),
+        "--flake-lock".to_owned(),
+        after_path.to_string_lossy().into_owned(),
+        "--project-dir".to_owned(),
+        proj_stdin.to_string_lossy().into_owned(),
+        "--before-lock-stdin".to_owned(),
+    ];
+    let out_stdin = cli::run_with_context_and_stdin(
+        &argv_stdin,
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+        Some(FLAKE_LOCK_BEFORE),
+    );
+    assert_eq!(out_stdin.exit_code, 0, "stderr: {}", out_stdin.stderr);
+    assert_eq!(
+        fs::read_to_string(proj_stdin.join("deps.edn")).unwrap_or_default(),
+        DEPS_COMMENTED_EXPECTED_EDN
+    );
+    assert_eq!(
+        fs::read_to_string(proj_stdin.join("deps-lock.json")).unwrap_or_default(),
+        DEPS_LOCK_EXPECTED_JSON
+    );
+
+    // Subprocess check with real piped stdin and compact empty arrays/objects.
+    let proj_subproc = root.join("proj-subproc-stdin");
+    assert!(fs::create_dir_all(&proj_subproc).is_ok());
+    common::write_text(&proj_subproc.join("deps.edn"), DEPS_COMMENTED_EDN);
+    common::write_text(
+        &proj_subproc.join("deps-lock.json"),
+        DEPS_LOCK_EMPTY_COLLECTIONS_JSON,
+    );
+    let spawned = Command::new(env!("CARGO_BIN_EXE_nix-flake-bump-cascade"))
+        .args([
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_subproc.to_string_lossy(),
+            "--before-lock-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    assert!(spawned.is_ok(), "failed to spawn CLI binary: {spawned:?}");
+    if let Ok(mut child) = spawned {
+        if let Some(mut child_stdin) = child.stdin.take() {
+            assert!(child_stdin.write_all(FLAKE_LOCK_BEFORE.as_bytes()).is_ok());
+        }
+        let output = child.wait_with_output();
+        assert!(output.is_ok());
+        if let Ok(out) = output {
+            assert!(
+                out.status.success(),
+                "subprocess exited {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(stdout.lines().count(), 1);
+            let parsed: Result<clojure_deps::ProjectClojureSyncReport, _> =
+                serde_json::from_str(stdout.trim());
+            assert!(parsed.is_ok(), "stdout: {stdout}");
+            if let Ok(rep) = parsed {
+                assert!(rep.changed);
+                assert_eq!(rep.updated_lock_repos, vec!["octo/widgets".to_owned()]);
+            }
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(proj_subproc.join("deps-lock.json")).unwrap_or_default(),
+        DEPS_LOCK_EMPTY_COLLECTIONS_EXPECTED_JSON
+    );
+
+    // 3. `--before-lock-stdin` with empty stdin -> treats every direct GitHub input as a candidate.
+    let proj_empty_stdin = root.join("proj-empty-stdin");
+    assert!(fs::create_dir_all(&proj_empty_stdin).is_ok());
+    common::write_text(&proj_empty_stdin.join("deps.edn"), DEPS_COMMENTED_EDN);
+    common::write_text(&proj_empty_stdin.join("deps-lock.json"), DEPS_LOCK_JSON);
+    let argv_empty_stdin: Vec<String> = vec![
+        "nix-flake-bump-cascade".to_owned(),
+        "sync-clojure-deps".to_owned(),
+        "--flake-lock".to_owned(),
+        after_path.to_string_lossy().into_owned(),
+        "--project-dir".to_owned(),
+        proj_empty_stdin.to_string_lossy().into_owned(),
+        "--before-lock-stdin".to_owned(),
+    ];
+    let out_empty_stdin = cli::run_with_context_and_stdin(
+        &argv_empty_stdin,
+        &root.to_string_lossy(),
+        &root.to_string_lossy(),
+        &env,
+        Some(""),
+    );
+    assert_eq!(
+        out_empty_stdin.exit_code, 0,
+        "stderr: {}",
+        out_empty_stdin.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(proj_empty_stdin.join("deps.edn")).unwrap_or_default(),
+        DEPS_COMMENTED_EXPECTED_EDN
+    );
+    assert_eq!(
+        fs::read_to_string(proj_empty_stdin.join("deps-lock.json")).unwrap_or_default(),
+        DEPS_LOCK_EXPECTED_JSON
+    );
+
+    // 4. Standalone without `--before-lock` or `--before-lock-stdin` (and idempotent rerun).
+    let proj_standalone = root.join("proj-standalone");
+    assert!(fs::create_dir_all(&proj_standalone).is_ok());
+    common::write_text(&proj_standalone.join("deps.edn"), DEPS_COMMENTED_EDN);
+    common::write_text(
+        &proj_standalone.join("deps-lock.json"),
+        DEPS_LOCK_EMPTY_COLLECTIONS_JSON,
+    );
+    let out_standalone = common::run_cli(
+        &[
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_standalone.to_string_lossy(),
+        ],
+        root,
+        root,
+        &env,
+    );
+    assert_eq!(
+        out_standalone.exit_code, 0,
+        "stderr: {}",
+        out_standalone.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(proj_standalone.join("deps.edn")).unwrap_or_default(),
+        DEPS_COMMENTED_EXPECTED_EDN
+    );
+    assert_eq!(
+        fs::read_to_string(proj_standalone.join("deps-lock.json")).unwrap_or_default(),
+        DEPS_LOCK_EMPTY_COLLECTIONS_EXPECTED_JSON
+    );
+
+    let out_rerun = common::run_cli(
+        &[
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_standalone.to_string_lossy(),
+        ],
+        root,
+        root,
+        &env,
+    );
+    assert_eq!(out_rerun.exit_code, 0, "stderr: {}", out_rerun.stderr);
+    assert_eq!(
+        out_rerun.stdout,
+        "{\"changed\":false,\"deps_edn_changed\":false,\"deps_lock_changed\":false,\"updated\":[],\"updated_lock_repos\":[]}\n"
+    );
+
+    // 5. Missing `deps.edn` succeeds cleanly as a no-op.
+    let proj_noop = root.join("proj-no-deps-edn");
+    assert!(fs::create_dir_all(&proj_noop).is_ok());
+    let out_noop = common::run_cli(
+        &[
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_noop.to_string_lossy(),
+        ],
+        root,
+        root,
+        &env,
+    );
+    assert_eq!(out_noop.exit_code, 0, "stderr: {}", out_noop.stderr);
+    assert_eq!(
+        out_noop.stdout,
+        "{\"changed\":false,\"deps_edn_changed\":false,\"deps_lock_changed\":false,\"updated\":[],\"updated_lock_repos\":[]}\n"
+    );
+
+    // 6. Conflicting `--before-lock` and `--before-lock-stdin` returns exit code 2.
+    let out_conflict = common::run_cli(
+        &[
+            "sync-clojure-deps",
+            "--flake-lock",
+            &after_path.to_string_lossy(),
+            "--project-dir",
+            &proj_noop.to_string_lossy(),
+            "--before-lock",
+            &before_path.to_string_lossy(),
+            "--before-lock-stdin",
+        ],
+        root,
+        root,
+        &env,
+    );
+    assert_eq!(out_conflict.exit_code, 2);
 }

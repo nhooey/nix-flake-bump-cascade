@@ -2,7 +2,7 @@
 //! commit-mirrored body syncing to `git-marshal sync`, and delegates wave
 //! merging to the configured `merge.command`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +17,7 @@ use crate::plan::EffectivePlan;
 use crate::resource_gate;
 use crate::state_folder::{self, RunFiles};
 use crate::step_states::{self, FoldStep, RunIdentity, StepState};
-use crate::steps::{self, Derivation, Step};
+use crate::steps::{self, Derivation, Step, StepFlake};
 use crate::subject;
 use crate::template;
 
@@ -288,6 +288,275 @@ fn run_cmd_capture_with_env(
         cmd.envs(child_env);
     }
     capture_command_output(&mut cmd, program, args)
+}
+
+fn is_nix_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '\'')
+}
+
+/// Strips Nix `#` line comments, `/* ... */` block comments, and string literal
+/// contents (`"..."` and `''...''`), preserving surrounding structure so token
+/// matching never triggers inside comments or string values.
+fn strip_nix_comments_and_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '#' => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev_star = false;
+                for c in chars.by_ref() {
+                    if prev_star && c == '/' {
+                        break;
+                    }
+                    prev_star = c == '*';
+                }
+                out.push(' ');
+            }
+            '"' => {
+                out.push_str("\"\"");
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == '"' {
+                        break;
+                    }
+                }
+            }
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                out.push_str("''''");
+                while let Some(c) = chars.next() {
+                    if c == '\'' && chars.peek() == Some(&'\'') {
+                        chars.next();
+                        match chars.peek().copied() {
+                            Some('\'') | Some('$') => {
+                                chars.next();
+                            }
+                            Some('\\') => {
+                                chars.next();
+                                chars.next();
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn find_nix_keyword_assignments<'a>(stripped: &'a str, keyword: &str) -> Vec<&'a str> {
+    let mut results = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = stripped[offset..].find(keyword) {
+        let start = offset + rel;
+        let end = start + keyword.len();
+        let before_ok = stripped[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_nix_ident_char(c));
+        let after = &stripped[end..];
+        let after_ok = after.chars().next().is_none_or(|c| !is_nix_ident_char(c));
+        if before_ok && after_ok {
+            let trimmed = after.trim_start();
+            if let Some(rhs) = trimmed.strip_prefix('=')
+                && !rhs.starts_with('=')
+            {
+                results.push(rhs.trim_start());
+            }
+        }
+        offset = end;
+    }
+    results
+}
+
+fn skip_nix_ident(s: &str) -> Option<&str> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut byte_len = first.len_utf8();
+    for ch in chars {
+        if is_nix_ident_char(ch) {
+            byte_len += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(&s[byte_len..])
+}
+
+fn skip_balanced_braces(s: &str) -> Option<&str> {
+    let mut chars = s.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '{' {
+        return None;
+    }
+    let mut depth: usize = 1;
+    for (idx, ch) in chars {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[idx + ch.len_utf8()..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_empty_lambda_body(rhs: &str) -> bool {
+    let after_param = if rhs.starts_with('{') {
+        let Some(after_set) = skip_balanced_braces(rhs) else {
+            return false;
+        };
+        let after_set = after_set.trim_start();
+        if let Some(after_at) = after_set.strip_prefix('@') {
+            let Some(rest) = skip_nix_ident(after_at.trim_start()) else {
+                return false;
+            };
+            rest
+        } else {
+            after_set
+        }
+    } else if let Some(after_ident) = skip_nix_ident(rhs) {
+        let after_ident = after_ident.trim_start();
+        if let Some(after_at) = after_ident.strip_prefix('@') {
+            let Some(rest) = skip_balanced_braces(after_at.trim_start()) else {
+                return false;
+            };
+            rest
+        } else {
+            after_ident
+        }
+    } else {
+        return false;
+    };
+
+    let Some(after_colon) = after_param.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    let Some(after_open) = after_colon.trim_start().strip_prefix('{') else {
+        return false;
+    };
+    let Some(after_close) = after_open.trim_start().strip_prefix('}') else {
+        return false;
+    };
+    matches!(
+        after_close.trim_start().chars().next(),
+        None | Some(';' | '}')
+    )
+}
+
+/// Returns `true` when `flake_src` defines an empty `outputs` function
+/// (e.g. `outputs = _: { };` or `outputs = { ... }: { };`), as used by
+/// `flake-parts` partition-only input flakes.
+pub fn has_empty_flake_outputs(flake_src: &str) -> bool {
+    let stripped = strip_nix_comments_and_strings(flake_src);
+    find_nix_keyword_assignments(&stripped, "outputs")
+        .into_iter()
+        .any(is_empty_lambda_body)
+}
+
+/// Returns `true` when `root_src` references `dir` via `extraInputsFlake = ./<dir>`.
+pub fn root_references_extra_inputs_flake(root_src: &str, dir: &str) -> bool {
+    let norm = dir.trim_start_matches("./").trim_end_matches('/');
+    if norm.is_empty() || norm == "." {
+        return false;
+    }
+    let stripped = strip_nix_comments_and_strings(root_src);
+    find_nix_keyword_assignments(&stripped, "extraInputsFlake")
+        .into_iter()
+        .any(|rhs| {
+            let Some(after_dot) = rhs.strip_prefix("./") else {
+                return false;
+            };
+            let Some(after_dir) = after_dot.strip_prefix(norm) else {
+                return false;
+            };
+            let after_slash = after_dir.strip_prefix('/').unwrap_or(after_dir);
+            after_slash
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '}' | ')' | ','))
+        })
+}
+
+fn is_partition_input_flake(dir: &str, root_flake_nix: &str, sub_flake_nix: Option<&str>) -> bool {
+    if dir == "." || dir.is_empty() {
+        return false;
+    }
+    root_references_extra_inputs_flake(root_flake_nix, dir)
+        || sub_flake_nix.is_some_and(has_empty_flake_outputs)
+}
+
+/// Resolves check working directories for a step's flake directories.
+///
+/// Sub-flakes that are partition-only input flakes (referenced by root
+/// `flake.nix` via `extraInputsFlake` or declaring empty `outputs = ...: { };`)
+/// resolve to `"."` whenever a root `flake.nix` is present so `check` evaluates
+/// the root flake's partitioned `checks` instead of an empty sub-flake.
+/// Standalone non-partition sub-flakes continue to run checks in their own
+/// directory. Resolved directories are deduplicated in first-seen order.
+pub fn resolve_check_dirs(
+    flake_dirs: &[&str],
+    root_flake_nix: Option<&str>,
+    sub_flake_nix: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut resolved = Vec::new();
+    for raw_dir in flake_dirs {
+        let candidate = if *raw_dir == "." || raw_dir.is_empty() {
+            ".".to_owned()
+        } else if let Some(root_src) = root_flake_nix
+            && is_partition_input_flake(
+                raw_dir,
+                root_src,
+                sub_flake_nix.get(*raw_dir).map(String::as_str),
+            )
+        {
+            ".".to_owned()
+        } else {
+            (*raw_dir).to_owned()
+        };
+        if seen.insert(candidate.clone()) {
+            resolved.push(candidate);
+        }
+    }
+    resolved
+}
+
+fn resolve_step_check_dirs(worktree: &Path, flakes: &[StepFlake]) -> Vec<String> {
+    let root_flake_nix = fs::read_to_string(worktree.join("flake.nix")).ok();
+    let mut sub_flake_nix = BTreeMap::new();
+    for sf in flakes {
+        if sf.dir != "."
+            && !sub_flake_nix.contains_key(&sf.dir)
+            && let Ok(text) = fs::read_to_string(worktree.join(&sf.dir).join("flake.nix"))
+        {
+            sub_flake_nix.insert(sf.dir.clone(), text);
+        }
+    }
+    let dirs: Vec<&str> = flakes.iter().map(|sf| sf.dir.as_str()).collect();
+    resolve_check_dirs(&dirs, root_flake_nix.as_deref(), &sub_flake_nix)
 }
 
 /// Optional layout-agnostic worktree placement configuration from `plan.yaml`.
@@ -626,24 +895,25 @@ pub fn execute_step_with_env(
     // 3. check phase (delegated to resource-gate batch queue when available)
     record_phase_started(files, &step.id, "check", me, Some(&worktree))?;
     let check_cmd = plan.check_command(&step.repository);
+    let check_dirs = resolve_step_check_dirs(&worktree, &step.flakes);
     let check_res: Result<String, String> = (|| {
         let mut combined = String::new();
-        for sf in &step.flakes {
-            let flake_dir = if sf.dir == "." {
+        for dir in &check_dirs {
+            let check_dir = if dir == "." {
                 worktree.clone()
             } else {
-                worktree.join(&sf.dir)
+                worktree.join(dir)
             };
             let out = run_gated_cmd_capture_with_env(
                 "bash",
                 &["-c", &check_cmd],
-                &flake_dir,
+                &check_dir,
                 &batch_child_env,
                 task_epoch_ms,
             )?;
             if let Err(warnings) = consumers::check_stale_follows_stderr(&out) {
                 return Err(consumers::format_stale_follows_error(
-                    &format!("{} ({})", step.repository, sf.dir),
+                    &format!("{} ({dir})", step.repository),
                     &warnings,
                 ));
             }
@@ -1193,5 +1463,121 @@ mod tests {
             step_worktree_path(checkout, "weekly", 1, "cascade/weekly/root", &placement),
             PathBuf::from("/srv/checkouts/widgets.worktrees/weekly-step-1")
         );
+    }
+
+    #[test]
+    fn resolves_partition_dev_flake_to_root_and_deduplicates() {
+        let root_flake = r#"
+{
+  outputs = inputs@{ flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [ inputs.flake-parts.flakeModules.partitions ];
+      partitions.dev = {
+        extraInputsFlake = ./dev;
+        module.imports = [ ./dev/flake-module.nix ];
+      };
+    };
+}
+"#;
+        let dev_flake = "{\n  inputs.dev-nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";\n  outputs = _: { };\n}\n";
+        let standalone_flake =
+            "{\n  outputs = { self, nixpkgs }: { checks.x86_64-linux.smoke = self; };\n}\n";
+        let sub_flakes = BTreeMap::from([
+            ("dev".to_owned(), dev_flake.to_owned()),
+            ("examples/app".to_owned(), standalone_flake.to_owned()),
+        ]);
+
+        // Partition-only dev flake resolves to root `.`.
+        assert_eq!(
+            resolve_check_dirs(&["dev"], Some(root_flake), &sub_flakes),
+            vec![".".to_owned()]
+        );
+
+        // Root + dev deduplicates to a single root check in both orders.
+        assert_eq!(
+            resolve_check_dirs(&[".", "dev"], Some(root_flake), &sub_flakes),
+            vec![".".to_owned()]
+        );
+        assert_eq!(
+            resolve_check_dirs(&["dev", "."], Some(root_flake), &sub_flakes),
+            vec![".".to_owned()]
+        );
+
+        // Standalone non-partition sub-flake stays in its own directory.
+        assert_eq!(
+            resolve_check_dirs(&["examples/app"], Some(root_flake), &sub_flakes),
+            vec!["examples/app".to_owned()]
+        );
+
+        // Mixed partition + standalone keeps deterministic order.
+        assert_eq!(
+            resolve_check_dirs(&["dev", "examples/app"], Some(root_flake), &sub_flakes),
+            vec![".".to_owned(), "examples/app".to_owned()]
+        );
+
+        // Without a root flake.nix, sub-flakes are never redirected to `.`.
+        assert_eq!(
+            resolve_check_dirs(&["dev"], None, &sub_flakes),
+            vec!["dev".to_owned()]
+        );
+    }
+
+    #[test]
+    fn detects_empty_outputs_and_extra_inputs_flake_without_comment_or_string_false_positives() {
+        assert!(has_empty_flake_outputs("{ outputs = _: { }; }"));
+        assert!(has_empty_flake_outputs("{ outputs = _: {}; }"));
+        assert!(has_empty_flake_outputs("{ outputs = { ... }: { }; }"));
+        assert!(has_empty_flake_outputs(
+            "{ outputs = inputs@{ self, ... }:\n  {\n  }; }"
+        ));
+        assert!(has_empty_flake_outputs(
+            "{ outputs = { self, ... }@inputs: { }; }"
+        ));
+        assert!(!has_empty_flake_outputs(
+            r#"{ description = "outputs = _: { };"; outputs = { self }: { checks = {}; }; }"#
+        ));
+        assert!(!has_empty_flake_outputs(
+            "# outputs = _: { };\n{ outputs = inputs: flake-parts.lib.mkFlake { inherit inputs; } {}; }"
+        ));
+
+        let root_with_comments = r#"
+{
+  description = "extraInputsFlake = ./fake;";
+  # extraInputsFlake = ./commented;
+  /* extraInputsFlake = ./block-commented; */
+  partitions.dev.extraInputsFlake = ./dev;
+  partitions.nested = {
+    extraInputsFlake = ./sub/dev/;
+  };
+}
+"#;
+        assert!(root_references_extra_inputs_flake(
+            root_with_comments,
+            "dev"
+        ));
+        assert!(root_references_extra_inputs_flake(
+            root_with_comments,
+            "sub/dev"
+        ));
+        assert!(!root_references_extra_inputs_flake(
+            root_with_comments,
+            "de"
+        ));
+        assert!(!root_references_extra_inputs_flake(
+            root_with_comments,
+            "dev2"
+        ));
+        assert!(!root_references_extra_inputs_flake(
+            root_with_comments,
+            "fake"
+        ));
+        assert!(!root_references_extra_inputs_flake(
+            root_with_comments,
+            "commented"
+        ));
+        assert!(!root_references_extra_inputs_flake(
+            root_with_comments,
+            "block-commented"
+        ));
     }
 }

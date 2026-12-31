@@ -26,6 +26,14 @@ const RETRY_PLAN_YAML: &str = include_str!("fixtures/orchestrator/retry-plan.yam
 const GUARD_PLAN_YAML: &str = include_str!("fixtures/orchestrator/guard-plan.yaml");
 const DAG_ISOLATION_PLAN_YAML: &str = include_str!("fixtures/orchestrator/dag-isolation-plan.yaml");
 const PLACEMENT_PLAN_YAML: &str = include_str!("fixtures/orchestrator/placement-plan.yaml");
+const PARTITION_CHECK_PLAN_YAML: &str =
+    include_str!("fixtures/orchestrator/partition-check-plan.yaml");
+const CHECK_LOG_PWD_SH: &str = include_str!("fixtures/orchestrator/check-log-pwd.sh");
+const PARTITION_ROOT_FLAKE_NIX: &str =
+    include_str!("fixtures/orchestrator/partition-root-flake.nix");
+const PARTITION_DEV_FLAKE_NIX: &str = include_str!("fixtures/orchestrator/partition-dev-flake.nix");
+const STANDALONE_SUB_FLAKE_NIX: &str =
+    include_str!("fixtures/orchestrator/standalone-sub-flake.nix");
 const MARSHAL_STUB_SH: &str = include_str!("fixtures/orchestrator/git-marshal-stub.sh");
 const MARSHAL_ARGS_STUB_SH: &str = include_str!("fixtures/orchestrator/git-marshal-args-stub.sh");
 const MERGE_STUB_SH: &str = include_str!("fixtures/orchestrator/git-merge-train-stub.sh");
@@ -950,5 +958,218 @@ fn run_places_worktree_under_configured_workspaces_root_through_symlink() {
     assert!(
         !links_dir.join("consumer.worktrees").exists(),
         "must not allocate sibling .worktrees directory beside symlink"
+    );
+}
+
+#[test]
+fn partition_dev_check_runs_at_root_deduplicated_while_standalone_subflake_checks_locally() {
+    let Ok(dir) = TempDir::new() else {
+        return;
+    };
+    let root = dir.path();
+
+    let bare = root.join("origin/consumer.git");
+    let consumer_checkout = root.join("checkouts/consumer");
+    let leaf_checkout = root.join("checkouts/leaf");
+    let bin_dir = root.join("bin");
+    assert!(fs::create_dir_all(&leaf_checkout).is_ok());
+    assert!(fs::create_dir_all(&bin_dir).is_ok());
+
+    git_fixture::init_origin_and_checkout(
+        &bare,
+        &consumer_checkout,
+        git_fixture::CONSUMER_FLAKE_LOCK,
+    );
+    common::write_text(
+        &consumer_checkout.join("flake.nix"),
+        PARTITION_ROOT_FLAKE_NIX,
+    );
+    assert!(fs::create_dir_all(consumer_checkout.join("dev")).is_ok());
+    common::write_text(
+        &consumer_checkout.join("dev/flake.nix"),
+        PARTITION_DEV_FLAKE_NIX,
+    );
+    common::write_text(
+        &consumer_checkout.join("dev/flake.lock"),
+        git_fixture::CONSUMER_FLAKE_LOCK,
+    );
+    assert!(fs::create_dir_all(consumer_checkout.join("examples/app")).is_ok());
+    common::write_text(
+        &consumer_checkout.join("examples/app/flake.nix"),
+        STANDALONE_SUB_FLAKE_NIX,
+    );
+    common::write_text(
+        &consumer_checkout.join("examples/app/flake.lock"),
+        git_fixture::CONSUMER_FLAKE_LOCK,
+    );
+    git_fixture::run_git(
+        &consumer_checkout,
+        &[
+            "add",
+            "flake.nix",
+            "dev/flake.nix",
+            "dev/flake.lock",
+            "examples/app/flake.nix",
+            "examples/app/flake.lock",
+        ],
+    );
+    git_fixture::run_git(
+        &consumer_checkout,
+        &[
+            "commit",
+            "-m",
+            "Add partitioned dev and standalone sub-flake",
+        ],
+    );
+    git_fixture::run_git(&consumer_checkout, &["push", "origin", "main"]);
+
+    exec::write_executable(&bin_dir.join("nix"), NIX_REWRITE_LOCK_STUB_SH);
+    let marshal_stub = bin_dir.join("git-marshal");
+    exec::write_executable(
+        &marshal_stub,
+        &template::render_template(
+            MARSHAL_STUB_SH,
+            &[
+                ("__LOG_FILE__", &root.join("marshal.log").to_string_lossy()),
+                ("__PR_NUM__", "55"),
+            ],
+        ),
+    );
+
+    let pwd_log = root.join("check-pwds.log");
+    let check_script = root.join("check-pwd.sh");
+    exec::write_executable(
+        &check_script,
+        &template::render_template(
+            CHECK_LOG_PWD_SH,
+            &[("__PWD_LOG__", &pwd_log.to_string_lossy())],
+        ),
+    );
+
+    let plan_path = root.join("plan.yaml");
+    common::write_text(
+        &plan_path,
+        &template::render_template(
+            PARTITION_CHECK_PLAN_YAML,
+            &[
+                ("__LEAF_CHECKOUT__", &leaf_checkout.to_string_lossy()),
+                (
+                    "__CONSUMER_CHECKOUT__",
+                    &consumer_checkout.to_string_lossy(),
+                ),
+                ("__CHECK_SCRIPT__", &check_script.to_string_lossy()),
+            ],
+        ),
+    );
+    let Some(plan) = load_plan_for(root, &plan_path) else {
+        return;
+    };
+
+    let consumer_lock: Value =
+        serde_json::from_str(git_fixture::CONSUMER_FLAKE_LOCK).unwrap_or(Value::Null);
+    let canonical_wt = |state_suffix: &str| {
+        let p = root.join("checkouts/consumer.worktrees/partition-check-step-1");
+        let _ = state_suffix;
+        fs::canonicalize(&p).unwrap_or(p)
+    };
+
+    // Case 1: Only `dev/` is behind -> check runs at root worktree once.
+    let snap_dev_only = json!({
+        "repositories": {
+            "octo/leaf": {
+                "tip": "2222222222222222222222222222222222222222",
+                "default-branch": "main",
+                "flakes": {}
+            },
+            "octo/consumer": {
+                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "default-branch": "main",
+                "flakes": {
+                    "dev": consumer_lock
+                }
+            }
+        },
+        "compares": [
+            {
+                "repository": "octo/leaf",
+                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "head": "2222222222222222222222222222222222222222",
+                "files": ["default.nix"]
+            }
+        ]
+    });
+    let state_1 = root.join("state-dev-only");
+    let out_1 = run_cascade_with_bin(
+        &plan,
+        &plan_path,
+        &snap_dev_only,
+        &state_1,
+        &marshal_stub,
+        &bin_dir,
+    );
+    assert_eq!(out_1.exit_code, 3, "stderr: {}", out_1.stderr);
+    let wt_canon = canonical_wt("dev-only");
+    let logged_1: Vec<String> = fs::read_to_string(&pwd_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        logged_1,
+        vec![wt_canon.to_string_lossy().into_owned()],
+        "dev/ partition bump must run check at root worktree"
+    );
+
+    // Case 2: Both `.` and `dev/` plus standalone `examples/app` in the same step
+    // -> root check runs once (deduplicated) and standalone sub-flake runs in `examples/app`.
+    let _ = fs::remove_file(&pwd_log);
+    let snap_mixed = json!({
+        "repositories": {
+            "octo/leaf": {
+                "tip": "2222222222222222222222222222222222222222",
+                "default-branch": "main",
+                "flakes": {}
+            },
+            "octo/consumer": {
+                "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "default-branch": "main",
+                "flakes": {
+                    ".": consumer_lock,
+                    "dev": consumer_lock,
+                    "examples/app": consumer_lock
+                }
+            }
+        },
+        "compares": [
+            {
+                "repository": "octo/leaf",
+                "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "head": "2222222222222222222222222222222222222222",
+                "files": ["default.nix"]
+            }
+        ]
+    });
+    let state_2 = root.join("state-mixed");
+    let out_2 = run_cascade_with_bin(
+        &plan,
+        &plan_path,
+        &snap_mixed,
+        &state_2,
+        &marshal_stub,
+        &bin_dir,
+    );
+    assert_eq!(out_2.exit_code, 3, "stderr: {}", out_2.stderr);
+    let logged_2: Vec<String> = fs::read_to_string(&pwd_log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        logged_2,
+        vec![
+            wt_canon.to_string_lossy().into_owned(),
+            wt_canon.join("examples/app").to_string_lossy().into_owned(),
+        ],
+        "root + dev must deduplicate to one root check while standalone sub-flake runs locally"
     );
 }
