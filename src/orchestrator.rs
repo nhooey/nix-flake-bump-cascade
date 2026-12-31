@@ -14,6 +14,7 @@ use crate::consumers;
 use crate::convergence::PinMap;
 use crate::journal;
 use crate::plan::EffectivePlan;
+use crate::progress_sidecar::{self, ProgressSidecar};
 use crate::resource_gate;
 use crate::state_folder::{self, RunFiles};
 use crate::step_states::{self, FoldStep, RunIdentity, StepState};
@@ -723,6 +724,14 @@ pub fn execute_step(
     )
 }
 
+struct StepExecContext<'a> {
+    plan: &'a EffectivePlan,
+    files: &'a RunFiles,
+    me: &'a RunIdentity,
+    marshal_bin: &'a str,
+    child_env: &'a BTreeMap<String, String>,
+}
+
 /// Executes one ready step, forwarding `child_env` (such as `GITHUB_TOKEN` and
 /// `NIX_CONFIG`) to `nix flake update`, the check command, and `git-marshal sync`.
 pub fn execute_step_with_env(
@@ -734,6 +743,28 @@ pub fn execute_step_with_env(
     marshal_bin: &str,
     child_env: &BTreeMap<String, String>,
 ) -> Result<PrSyncResult, String> {
+    let ctx = StepExecContext {
+        plan,
+        files,
+        me,
+        marshal_bin,
+        child_env,
+    };
+    execute_step_with_phase_hook(&ctx, step, |_| {})
+}
+
+fn execute_step_with_phase_hook(
+    ctx: &StepExecContext<'_>,
+    step: &Step,
+    mut on_phase: impl FnMut(&str),
+) -> Result<PrSyncResult, String> {
+    let StepExecContext {
+        plan,
+        files,
+        me,
+        marshal_bin,
+        child_env,
+    } = *ctx;
     let task_epoch_ms = resource_gate::resolve_run_task_epoch_ms(child_env);
     let batch_child_env = resource_gate::batch_env(child_env, task_epoch_ms);
     let manifest = plan.manifest();
@@ -772,6 +803,7 @@ pub fn execute_step_with_env(
 
     // 1. worktree phase
     record_phase_started(files, &step.id, "worktree", me, Some(&worktree))?;
+    on_phase("worktree");
     if let Err(err) = run_cmd_capture(
         "git",
         &["fetch", "origin", &repo_entry.default_branch],
@@ -825,6 +857,7 @@ pub fn execute_step_with_env(
 
     // 2. update phase
     record_phase_started(files, &step.id, "update", me, Some(&worktree))?;
+    on_phase("update");
     let mut update_output = String::new();
     let mut extra_stage_paths: Vec<String> = Vec::new();
     for sf in &step.flakes {
@@ -894,6 +927,7 @@ pub fn execute_step_with_env(
 
     // 3. check phase (delegated to resource-gate batch queue when available)
     record_phase_started(files, &step.id, "check", me, Some(&worktree))?;
+    on_phase("check");
     let check_cmd = plan.check_command(&step.repository);
     let check_dirs = resolve_step_check_dirs(&worktree, &step.flakes);
     let check_res: Result<String, String> = (|| {
@@ -934,6 +968,7 @@ pub fn execute_step_with_env(
 
     // 4. commit phase
     record_phase_started(files, &step.id, "commit", me, Some(&worktree))?;
+    on_phase("commit");
     let mut stage_paths: Vec<String> = step
         .flakes
         .iter()
@@ -971,6 +1006,7 @@ pub fn execute_step_with_env(
 
     // 5. push phase
     record_phase_started(files, &step.id, "push", me, Some(&worktree))?;
+    on_phase("push");
     if let Err(err) = run_cmd_capture(
         "git",
         &["push", "--force-with-lease", "origin", &step.branch],
@@ -982,6 +1018,7 @@ pub fn execute_step_with_env(
 
     // 6. pr phase (delegated to `git-marshal sync`)
     record_phase_started(files, &step.id, "pr", me, Some(&worktree))?;
+    on_phase("pr");
     match run_git_marshal_sync_with_env(
         &worktree,
         &step.repository,
@@ -1075,11 +1112,13 @@ pub struct RunRequest<'a> {
     pub dry_run: bool,
     pub marshal_bin: &'a str,
     pub child_env: Option<&'a BTreeMap<String, String>>,
+    pub sidecar_dir: Option<&'a Path>,
 }
 
 impl<'a> RunRequest<'a> {
     /// Creates a cascade run request with default lane (`All`), no reference pins,
-    /// no automatic merge, non-dry-run mode, and no extra child environment overrides.
+    /// no automatic merge, non-dry-run mode, no extra child environment overrides,
+    /// and no progress sidecar directory.
     #[must_use]
     pub fn new(
         plan: &'a EffectivePlan,
@@ -1099,6 +1138,7 @@ impl<'a> RunRequest<'a> {
             dry_run: false,
             marshal_bin,
             child_env: None,
+            sidecar_dir: None,
         }
     }
 
@@ -1134,6 +1174,13 @@ impl<'a> RunRequest<'a> {
     #[must_use]
     pub fn with_child_env(mut self, child_env: &'a BTreeMap<String, String>) -> Self {
         self.child_env = Some(child_env);
+        self
+    }
+
+    /// Sets the `agent-runs` directory where the structured progress sidecar is emitted.
+    #[must_use]
+    pub fn with_sidecar_dir(mut self, sidecar_dir: &'a Path) -> Self {
+        self.sidecar_dir = Some(sidecar_dir);
         self
     }
 }
@@ -1185,8 +1232,8 @@ pub fn run_cascade(request: &RunRequest<'_>) -> RunOutcome {
     }
 
     let files = state_folder::run_files(state_root, plan.name());
-    let checks_root = state_folder::checks_dir(state_root);
     let me = state_folder::run_id();
+    let sidecar_dir = request.sidecar_dir;
 
     let locked = state_folder::with_run_lock(&files, plan_file, "run", || {
         let mut warnings = Vec::new();
@@ -1241,22 +1288,49 @@ pub fn run_cascade(request: &RunRequest<'_>) -> RunOutcome {
         let run_task_epoch_ms = resource_gate::resolve_run_task_epoch_ms(child_env);
         let run_child_env = resource_gate::batch_env(child_env, run_task_epoch_ms);
 
-        for step in &derivation.steps {
-            let is_ready = initial_states
-                .get(&step.id)
-                .is_some_and(|st| st.state == "pending" && st.ready == Some(true));
-            if !is_ready {
-                continue;
-            }
-            match execute_step_with_env(
-                plan,
-                &files,
-                &checks_root,
-                step,
-                &me,
-                marshal_bin,
-                &run_child_env,
-            ) {
+        let ready_steps: Vec<&Step> = derivation
+            .steps
+            .iter()
+            .filter(|step| {
+                initial_states
+                    .get(&step.id)
+                    .is_some_and(|st| st.state == "pending" && st.ready == Some(true))
+            })
+            .collect();
+        let total = ready_steps.len();
+        let mut sidecar = if let (Some(dir), Some(first_step)) = (sidecar_dir, ready_steps.first())
+        {
+            let run_id = progress_sidecar::make_run_id(plan.name(), std::process::id());
+            ProgressSidecar::start(
+                dir,
+                run_id,
+                &first_step.repository,
+                "worktree",
+                0,
+                total,
+                None,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let exec_ctx = StepExecContext {
+            plan,
+            files: &files,
+            me: &me,
+            marshal_bin,
+            child_env: &run_child_env,
+        };
+        let mut completed = 0usize;
+        for step in &ready_steps {
+            let step_res = execute_step_with_phase_hook(&exec_ctx, step, |phase| {
+                if let Some(sc) = sidecar.as_mut() {
+                    let _ = sc.update(&step.repository, phase, completed, total, None);
+                }
+            });
+            completed += 1;
+            match step_res {
                 Ok(pr_res) => {
                     stdout.push_str(&format!(
                         "opened {} -> {} (#{})\n",
@@ -1340,6 +1414,14 @@ pub fn run_cascade(request: &RunRequest<'_>) -> RunOutcome {
                 };
             }
             if merge {
+                if let Some(sc) = sidecar.as_mut() {
+                    let merge_repo = if merge_entries.len() == 1 {
+                        merge_entries[0].0.as_str()
+                    } else {
+                        plan.name()
+                    };
+                    let _ = sc.update(merge_repo, "merge", completed, total, None);
+                }
                 match run_merge_command(plan, &files.merge_list, &files.report) {
                     Ok(out) => stdout.push_str(&out),
                     Err(err) => {

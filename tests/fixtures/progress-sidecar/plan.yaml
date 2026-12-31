@@ -1,0 +1,12 @@
+name: sidecar-test
+repositories:
+  octo/leaf:
+    checkout: __LEAF_CHECKOUT__
+    default-branch: main
+  octo/consumer:
+    checkout: __CONSUMER_CHECKOUT__
+    default-branch: main
+check:
+  default: "__CHECK_SCRIPT__"
+merge:
+  command: ["__MERGE_STUB__", --from, "{list}", --report, "{report}"]

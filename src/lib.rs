@@ -14,6 +14,7 @@ pub mod lock;
 pub mod orchestrator;
 pub mod plan;
 pub mod plan_files;
+pub mod progress_sidecar;
 pub mod resource_gate;
 pub mod state_folder;
 pub mod step_states;
