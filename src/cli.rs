@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -10,6 +10,7 @@ use cli_auth_traits::AuthError;
 use serde_json::{Value, json};
 
 use crate::auth::{self, AuthConfig, ProcessEffects};
+use crate::clojure_deps;
 use crate::consumers::{self, ConsumerEvalConfig};
 use crate::convergence::{self, AuditAllowlist, AuditReport, PinMap};
 use crate::forge;
@@ -274,6 +275,26 @@ enum Command {
         /// Print the audit report as JSON.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Synchronize Clojure `deps.edn` (`:git/sha`) and `deps-lock.json`
+    /// (`git-deps[].{rev,hash}`) against direct GitHub inputs in `flake.lock`.
+    SyncClojureDeps {
+        /// Path to the updated `flake.lock` file.
+        #[arg(long)]
+        flake_lock: String,
+
+        /// Path to the Clojure project directory containing `deps.edn` (and optional `deps-lock.json`).
+        #[arg(long)]
+        project_dir: String,
+
+        /// Path to the previous `flake.lock` JSON to diff against.
+        #[arg(long, conflicts_with = "before_lock_stdin")]
+        before_lock: Option<String>,
+
+        /// Read the previous `flake.lock` JSON from stdin (empty stdin treated as no prior lock).
+        #[arg(long, conflicts_with = "before_lock")]
+        before_lock_stdin: bool,
     },
 
     /// Inspect effective layered configuration and shipped defaults.
@@ -567,6 +588,26 @@ fn check_step_branches_formatted(
         .collect()
 }
 
+enum StdinSource<'a> {
+    ProcessStdin,
+    Provided(&'a str),
+}
+
+impl StdinSource<'_> {
+    fn read_to_string(&self) -> Result<String, String> {
+        match self {
+            Self::Provided(text) => Ok((*text).to_owned()),
+            Self::ProcessStdin => {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
 /// Runs the CLI with explicit `args`, `cwd`, `home`, and `env` for testability.
 pub fn run_with_context(
     args: &[String],
@@ -574,8 +615,21 @@ pub fn run_with_context(
     home: &str,
     env: &BTreeMap<String, String>,
 ) -> CliOutput {
+    run_with_context_and_stdin(args, cwd, home, env, None)
+}
+
+/// Runs the CLI with explicit `args`, `cwd`, `home`, `env`, and optional
+/// `stdin_data` for in-process testing of stdin-reading subcommands.
+pub fn run_with_context_and_stdin(
+    args: &[String],
+    cwd: &str,
+    home: &str,
+    env: &BTreeMap<String, String>,
+    stdin_data: Option<&str>,
+) -> CliOutput {
     let mut captured_notices: Vec<u8> = Vec::new();
-    let mut out = run_with_notice_sink(args, cwd, home, env, &mut captured_notices);
+    let stdin_src = StdinSource::Provided(stdin_data.unwrap_or(""));
+    let mut out = run_with_notice_sink(args, cwd, home, env, &stdin_src, &mut captured_notices);
     let notice_text = String::from_utf8_lossy(&captured_notices);
     if !notice_text.is_empty() {
         out.stderr = format!("{notice_text}{}", out.stderr);
@@ -588,6 +642,7 @@ fn run_with_notice_sink<W: Write>(
     cwd: &str,
     home: &str,
     env: &BTreeMap<String, String>,
+    stdin_src: &StdinSource<'_>,
     notice_sink: &mut W,
 ) -> CliOutput {
     let cli = match Cli::try_parse_from(args) {
@@ -1225,6 +1280,111 @@ fn run_with_notice_sink<W: Write>(
                 stderr: String::new(),
             }
         }
+        Command::SyncClojureDeps {
+            flake_lock,
+            project_dir,
+            before_lock,
+            before_lock_stdin,
+        } => {
+            let Some(abs_lock) = plan::absolute_path(cwd, home, &flake_lock) else {
+                return cli_err(
+                    2,
+                    format!("sync-clojure-deps: \"{flake_lock}\" isn't a path\n"),
+                );
+            };
+            let lock_path = Path::new(&abs_lock);
+            if !lock_path.is_file() {
+                return cli_err(2, format!("sync-clojure-deps: {abs_lock}: no such file\n"));
+            }
+            let Some(abs_project) = plan::absolute_path(cwd, home, &project_dir) else {
+                return cli_err(
+                    2,
+                    format!("sync-clojure-deps: \"{project_dir}\" isn't a path\n"),
+                );
+            };
+            let project_path = Path::new(&abs_project);
+            if !project_path.is_dir() {
+                return cli_err(
+                    2,
+                    format!(
+                        "sync-clojure-deps: project directory does not exist or is not a directory: {abs_project}\n"
+                    ),
+                );
+            }
+            let after_lock = match convergence::read_lock_file(lock_path) {
+                Ok(v) => v,
+                Err(err) => return cli_err(2, format!("sync-clojure-deps: {err}\n")),
+            };
+            let before_val = if let Some(ref before_arg) = before_lock {
+                let Some(abs_before) = plan::absolute_path(cwd, home, before_arg) else {
+                    return cli_err(
+                        2,
+                        format!("sync-clojure-deps: \"{before_arg}\" isn't a path\n"),
+                    );
+                };
+                let before_path = Path::new(&abs_before);
+                if !before_path.is_file() {
+                    return cli_err(
+                        2,
+                        format!("sync-clojure-deps: {abs_before}: no such file\n"),
+                    );
+                }
+                let raw = match fs::read_to_string(before_path) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return cli_err(
+                            1,
+                            format!("sync-clojure-deps: failed to read {abs_before}: {e}\n"),
+                        );
+                    }
+                };
+                match clojure_deps::parse_optional_before_lock(&raw) {
+                    Ok(v) => v,
+                    Err(err) => return cli_err(2, format!("sync-clojure-deps: {err}\n")),
+                }
+            } else if before_lock_stdin {
+                let raw = match stdin_src.read_to_string() {
+                    Ok(s) => s,
+                    Err(err) => return cli_err(1, format!("sync-clojure-deps: {err}\n")),
+                };
+                match clojure_deps::parse_optional_before_lock(&raw) {
+                    Ok(v) => v,
+                    Err(err) => return cli_err(2, format!("sync-clojure-deps: {err}\n")),
+                }
+            } else {
+                None
+            };
+
+            match clojure_deps::sync_project_clojure_deps(
+                project_path,
+                before_val.as_ref(),
+                &after_lock,
+                env,
+            ) {
+                Ok(outcome) => {
+                    let stdout = match serde_json::to_string(&outcome.report) {
+                        Ok(s) => format!("{s}\n"),
+                        Err(e) => {
+                            return cli_err(
+                                1,
+                                format!("sync-clojure-deps: failed to serialize report: {e}\n"),
+                            );
+                        }
+                    };
+                    let stderr = if outcome.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", outcome.warnings.join("\n"))
+                    };
+                    CliOutput {
+                        exit_code: 0,
+                        stdout,
+                        stderr,
+                    }
+                }
+                Err(err) => cli_err(1, format!("sync-clojure-deps: {err}\n")),
+            }
+        }
         Command::Config { action } => match action {
             ConfigAction::PrintDefault => CliOutput {
                 exit_code: 0,
@@ -1422,7 +1582,14 @@ pub fn run() -> i32 {
     let env: BTreeMap<String, String> = std::env::vars().collect();
 
     let mut stderr = std::io::stderr();
-    let output = run_with_notice_sink(&args, &cwd, &home, &env, &mut stderr);
+    let output = run_with_notice_sink(
+        &args,
+        &cwd,
+        &home,
+        &env,
+        &StdinSource::ProcessStdin,
+        &mut stderr,
+    );
     if !output.stdout.is_empty() {
         print!("{}", output.stdout);
     }

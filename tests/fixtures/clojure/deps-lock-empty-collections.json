@@ -1,0 +1,15 @@
+{
+  "lock-version": 5,
+  "git-deps": [
+    {
+      "lib": "io.github.octo/widgets",
+      "url": "https://github.com/octo/widgets.git",
+      "rev": "1111111111111111111111111111111111111111",
+      "git-dir": "https/github.com/octo/widgets",
+      "hash": "sha256-WIDGETS-OLD=",
+      "exclusions": [],
+      "extra": {}
+    }
+  ],
+  "mvn-deps": []
+}
