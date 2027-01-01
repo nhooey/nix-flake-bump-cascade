@@ -1,0 +1,27 @@
+# Shipped authentication capability defaults for `nix-flake-bump-cascade`.
+# Composed over `cli_plugin_env::DEFAULTS_YAML` and `cli_plugin_secretspec::DEFAULTS_YAML`
+# via `cli_plugin_config::LoadSpec::with_defaults_fragments`.
+
+# Ordered list of plugins tried for each capability. Overriding a list replaces
+# the default whole and stops following later default additions; use `[none]` to
+# opt into anonymous access explicitly.
+capabilities:
+  # Child processes (`gh api`, `git push`, `git-marshal sync`, check commands).
+  # Allowed values: non-empty list of distinct `env` | `secretspec` | `none`.
+  # Unit: plugin identifiers.
+  child-credentials:
+    - env
+    - secretspec
+
+  # Nix flake fetchers (`nix flake update`, `nix flake lock`).
+  # Allowed values: non-empty list of distinct `env` | `secretspec` | `none`.
+  # Unit: plugin identifiers.
+  nix-access-token:
+    - env
+    - secretspec
+
+  # Read-only readiness checks.
+  # Allowed values: non-empty list of distinct `env` | `secretspec` | `none`.
+  # Unit: plugin identifiers.
+  preflight:
+    - secretspec

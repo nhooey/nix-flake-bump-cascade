@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+use nix_flake_bump_cascade::auth::{self, AuthConfig};
 use nix_flake_bump_cascade::cli;
 use nix_flake_bump_cascade::plan::{self, StepBranchInput, YamlValue};
 use nix_flake_bump_cascade::plan_files;
@@ -75,10 +76,60 @@ fn every_key_in_defaults_file_has_a_comment() {
         "check should detect uncommented key"
     );
 
-    let defaults_missing = plan::uncommented_keys(plan_files::DEFAULTS_TEXT).unwrap_or_default();
+    assert_eq!(
+        plan::uncommented_keys(plan_files::DEFAULTS_TEXT),
+        Ok(Vec::new()),
+        "every defaults.yaml key must have a comment above it"
+    );
+
+    assert_eq!(
+        plan::uncommented_keys(auth::AUTH_CAPABILITIES_DEFAULTS_YAML),
+        Ok(Vec::new()),
+        "every config/auth.default.yaml key must have a comment above it"
+    );
+}
+
+#[test]
+fn defaults_yaml_auth_section_matches_composed_plugin_defaults_without_drift() {
+    let raw_defaults = plan::read_layer("defaults", plan_files::DEFAULTS_TEXT, None);
     assert!(
-        defaults_missing.is_empty(),
-        "every defaults.yaml key must have a comment above it: {defaults_missing:?}"
+        raw_defaults.is_ok(),
+        "config/defaults.yaml must parse cleanly: {raw_defaults:?}"
+    );
+    let Ok(raw_defaults) = raw_defaults else {
+        return;
+    };
+
+    let extracted = plan::extract_auth_yaml(&raw_defaults);
+    assert!(
+        extracted.is_some(),
+        "config/defaults.yaml must include plugins and capabilities"
+    );
+    let Some(extracted) = extracted else {
+        return;
+    };
+
+    let from_defaults_yaml: Result<AuthConfig, _> = serde_yaml_ng::from_str(&extracted);
+    assert!(
+        from_defaults_yaml.is_ok(),
+        "auth section of config/defaults.yaml must deserialize to AuthConfig: {from_defaults_yaml:?}"
+    );
+    let Ok(from_defaults_yaml) = from_defaults_yaml else {
+        return;
+    };
+
+    let composed = auth::load_auth_config_from(&BTreeMap::new(), None, None, &[]);
+    assert!(
+        composed.is_ok(),
+        "composed plugin defaults must load cleanly: {composed:?}"
+    );
+    let Ok(composed) = composed else {
+        return;
+    };
+
+    assert_eq!(
+        from_defaults_yaml, composed.value,
+        "config/defaults.yaml auth defaults drifted from cli-plugin-config composed plugin defaults"
     );
 }
 
@@ -292,9 +343,23 @@ repositories:
         &env,
     );
     assert_eq!(cfg_out.exit_code, 0, "stderr: {}", cfg_out.stderr);
-    assert!(cfg_out.stdout.contains("name: spring"));
-    assert!(cfg_out.stdout.contains("command: null"));
+    assert!(cfg_out.stdout.contains("name: spring  # plan:"));
+    assert!(
+        cfg_out
+            .stdout
+            .contains("command: null  # defaults: config/defaults.yaml")
+    );
+    assert!(
+        cfg_out
+            .stdout
+            .contains("variables: [GH_TOKEN, GITHUB_TOKEN]  # defaults")
+    );
     assert!(!cfg_out.stdout.contains("git-merge-train"));
+    assert!(
+        plan::parse_yaml(&cfg_out.stdout).is_ok(),
+        "annotated --show-config output must remain valid YAML:\n{}",
+        cfg_out.stdout
+    );
 
     let snap_path = Path::new(cwd)
         .join("tests/fixtures/snapshot-example.json")

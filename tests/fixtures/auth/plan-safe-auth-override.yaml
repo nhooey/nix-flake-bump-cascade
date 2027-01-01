@@ -1,0 +1,4 @@
+plugins:
+  secretspec:
+    profiles:
+      merge: plan-merge-prof

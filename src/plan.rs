@@ -115,20 +115,10 @@ pub struct EffectivePlan {
 #[derive(Debug, Clone)]
 pub struct EffectivePlanInput {
     pub defaults: Result<Layer, String>,
-    pub user_config: Option<Result<Layer, String>>,
     pub plan: Result<Layer, String>,
     pub manifest: Option<Result<Layer, String>>,
     pub extra_layers: Vec<Layer>,
     pub plan_path: String,
-    pub home: String,
-}
-
-/// Input to `effective_config` (config-only resolution without requiring a plan file).
-#[derive(Debug, Clone)]
-pub struct EffectiveConfigInput {
-    pub defaults: Result<Layer, String>,
-    pub user_config: Option<Result<Layer, String>>,
-    pub extra_layers: Vec<Layer>,
     pub home: String,
 }
 
@@ -272,6 +262,14 @@ fn needs_yaml_quoting(s: &str) -> bool {
     false
 }
 
+fn render_str(s: &str) -> String {
+    if needs_yaml_quoting(s) {
+        double_quoted(s)
+    } else {
+        s.to_owned()
+    }
+}
+
 /// Renders a YAML value on a single line.
 pub fn render_value(v: &YamlValue) -> String {
     match v {
@@ -291,13 +289,7 @@ pub fn render_value(v: &YamlValue) -> String {
                 f.to_string()
             }
         }
-        YamlValue::Str(s) => {
-            if needs_yaml_quoting(s) {
-                double_quoted(s)
-            } else {
-                s.clone()
-            }
-        }
+        YamlValue::Str(s) => render_str(s),
         YamlValue::Seq(items) => {
             let inner: Vec<String> = items.iter().map(render_value).collect();
             format!("[{}]", inner.join(", "))
@@ -305,13 +297,7 @@ pub fn render_value(v: &YamlValue) -> String {
         YamlValue::Map(map) => {
             let inner: Vec<String> = map
                 .iter()
-                .map(|(k, val)| {
-                    format!(
-                        "{}: {}",
-                        render_value(&YamlValue::Str(k.clone())),
-                        render_value(val)
-                    )
-                })
+                .map(|(k, val)| format!("{}: {}", render_str(k), render_value(val)))
                 .collect();
             format!("{{{}}}", inner.join(", "))
         }
@@ -654,33 +640,6 @@ pub fn read_layer(source: &str, text: &str, path: Option<String>) -> Result<Laye
         source: source.to_owned(),
         path,
         data: parsed.data,
-    })
-}
-
-/// Parses a sparse user YAML config file into a `Layer`.
-///
-/// An empty or comment-only file is treated as an empty mapping `{}` so an
-/// empty user config yields exact defaults; any non-mapping document is rejected.
-pub fn read_sparse_layer(source: &str, text: &str, path: Option<String>) -> Result<Layer, String> {
-    let parsed = parse_yaml(text).map_err(|e| format!("{source}: {e}"))?;
-    let data = if parsed.data.is_null()
-        && text.lines().all(|line| {
-            let trimmed = line.trim();
-            trimmed.is_empty() || trimmed.starts_with('#')
-        }) {
-        YamlValue::Map(BTreeMap::new())
-    } else if matches!(parsed.data, YamlValue::Map(_)) {
-        parsed.data
-    } else {
-        return Err(format!(
-            "{source}: must hold a mapping, not {}",
-            render_value(&parsed.data)
-        ));
-    };
-    Ok(Layer {
-        source: source.to_owned(),
-        path,
-        data,
     })
 }
 
@@ -2065,69 +2024,65 @@ pub fn extract_auth_yaml(layer: &Layer) -> Option<String> {
 }
 
 fn render_yaml_map(map: &BTreeMap<String, YamlValue>, indent: &str) -> String {
-    let mut lines = Vec::new();
-    for (k, v) in map {
-        let head = format!("{indent}{}:", render_value(&YamlValue::Str(k.clone())));
-        match v {
-            YamlValue::Map(child) if !child.is_empty() => {
-                lines.push(head);
-                let child_indent = format!("{indent}  ");
-                lines.push(render_yaml_map(child, &child_indent));
-            }
-            YamlValue::Null
-            | YamlValue::Bool(_)
-            | YamlValue::Int(_)
-            | YamlValue::Float(_)
-            | YamlValue::Str(_)
-            | YamlValue::Seq(_)
-            | YamlValue::Map(_) => {
-                lines.push(format!("{head} {}", render_value(v)));
-            }
-        }
-    }
-    lines.join("\n")
+    render_yaml_map_inner(map, indent, &[], None)
 }
 
-/// Merges defaults, optional user config, and extra override layers,
-/// and validates the schema without requiring a plan file.
-pub fn effective_config(input: EffectiveConfigInput) -> Result<EffectivePlan, Vec<String>> {
-    let defaults = input.defaults.map_err(|e| vec![e])?;
-    let user_config = match input.user_config {
-        Some(res) => Some(res.map_err(|e| vec![e])?),
-        None => None,
-    };
-
-    let mut layers = vec![defaults];
-    if let Some(user) = user_config {
-        layers.push(user);
-    }
-    layers.extend(input.extra_layers);
-
-    let (config, origins) = merge_layers(&layers);
-    let schema_errors = validate_schema(&config);
-    if !schema_errors.is_empty() {
-        let formatted = schema_errors
-            .into_iter()
-            .map(|err| {
-                let src = origin_of(&origins, &err.path).unwrap_or("config");
-                format!("{src}: {} {}", path_string(&err.path), err.message)
-            })
-            .collect();
-        return Err(formatted);
-    }
-
-    Ok(EffectivePlan { config, origins })
+fn render_yaml_map_annotated(
+    map: &BTreeMap<String, YamlValue>,
+    indent: &str,
+    prefix: &[PathSegment],
+    origins: &BTreeMap<Vec<PathSegment>, Origin>,
+) -> String {
+    render_yaml_map_inner(map, indent, prefix, Some(origins))
 }
 
-/// Merges defaults, optional user config, plan, optional manifest layer, and
-/// extra override layers (environment and CLI flags), resolves relative paths,
-/// and validates schema and cross-key references.
+fn render_yaml_map_inner(
+    map: &BTreeMap<String, YamlValue>,
+    indent: &str,
+    prefix: &[PathSegment],
+    origins: Option<&BTreeMap<Vec<PathSegment>, Origin>>,
+) -> String {
+    map.iter()
+        .map(|(k, v)| {
+            let head = format!("{indent}{}:", render_str(k));
+            let path: Vec<PathSegment> = prefix
+                .iter()
+                .cloned()
+                .chain(std::iter::once(PathSegment::Key(k.clone())))
+                .collect();
+            match v {
+                YamlValue::Map(child) if !child.is_empty() => {
+                    let child_indent = format!("{indent}  ");
+                    let body = render_yaml_map_inner(child, &child_indent, &path, origins);
+                    format!("{head}\n{body}")
+                }
+                YamlValue::Null
+                | YamlValue::Bool(_)
+                | YamlValue::Int(_)
+                | YamlValue::Float(_)
+                | YamlValue::Str(_)
+                | YamlValue::Seq(_)
+                | YamlValue::Map(_) => {
+                    let rendered = format!("{head} {}", render_value(v));
+                    match origins.and_then(|o| origin_of(o, &path)) {
+                        Some(origin) => {
+                            let clean = origin.replace(is_yaml_line_break, " ");
+                            format!("{rendered}  # {clean}")
+                        }
+                        None => rendered,
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Merges defaults, plan, optional manifest layer, and extra override layers
+/// (such as `cli-plugin-config` auth layers), resolves relative paths, and
+/// validates schema and cross-key references.
 pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<String>> {
     let defaults = input.defaults.map_err(|e| vec![e])?;
-    let user_config = match input.user_config {
-        Some(res) => Some(res.map_err(|e| vec![e])?),
-        None => None,
-    };
     let plan = input.plan.map_err(|e| vec![e])?;
 
     let has_from = plan
@@ -2172,9 +2127,6 @@ pub fn effective_plan(input: EffectivePlanInput) -> Result<EffectivePlan, Vec<St
     };
 
     let mut layers = vec![defaults];
-    if let Some(user) = user_config {
-        layers.push(user);
-    }
     layers.push(Layer {
         source: plan.source,
         path: plan.path,
@@ -2264,6 +2216,58 @@ impl EffectivePlan {
             .map(|k| PathSegment::Key((*k).to_owned()))
             .collect();
         origin_of(&self.origins, &path)
+    }
+
+    /// Returns a copy of this plan with provenance for every leaf in `subtree` updated.
+    ///
+    /// Queries `resolve_provenance` with each leaf's dotted key path and prunes stale
+    /// descendant entries when a subtree collapses to `null` or a scalar. Non-mapping or
+    /// empty `subtree` values leave provenance unchanged.
+    #[must_use]
+    pub fn with_provenance_from(
+        self,
+        subtree: &YamlValue,
+        mut resolve_provenance: impl FnMut(&str) -> Option<String>,
+    ) -> Self {
+        let paths: Vec<Vec<PathSegment>> = leaf_paths(subtree, &[])
+            .into_iter()
+            .filter(|path| !path.is_empty())
+            .collect();
+        if paths.is_empty() {
+            return self;
+        }
+        let next_rank = self
+            .origins
+            .values()
+            .map(|origin| origin.rank)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let retained = self
+            .origins
+            .into_iter()
+            .filter(|(existing, _)| !paths.iter().any(|path| existing.starts_with(path)));
+        let updated = paths.iter().filter_map(|path| {
+            let dotted = path
+                .iter()
+                .filter_map(|seg| match seg {
+                    PathSegment::Key(k) => Some(k.as_str()),
+                    PathSegment::Index(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            resolve_provenance(&dotted).map(|source| {
+                (
+                    path.clone(),
+                    Origin {
+                        source,
+                        rank: next_rank,
+                    },
+                )
+            })
+        });
+        let origins = retained.chain(updated).collect();
+        Self { origins, ..self }
     }
 
     pub fn manifest(&self) -> BTreeMap<String, RepoEntry> {
@@ -2739,12 +2743,13 @@ impl EffectivePlan {
             .collect()
     }
 
-    /// Renders the effective plan as clean YAML.
+    /// Renders the effective plan as valid YAML annotated with per-key provenance comments.
+    #[must_use]
     pub fn show_config(&self) -> String {
         let body = self
             .config
             .as_map()
-            .map(|m| render_yaml_map(m, ""))
+            .map(|m| render_yaml_map_annotated(m, "", &[], &self.origins))
             .unwrap_or_default();
         format!("{body}\n")
     }
@@ -2811,4 +2816,105 @@ pub fn uncommented_keys(text: &str) -> Result<Vec<Vec<PathSegment>>, String> {
         .map(|node| node.path)
         .collect();
     Ok(missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_path(keys: &[&str]) -> Vec<PathSegment> {
+        keys.iter()
+            .map(|k| PathSegment::Key((*k).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn with_provenance_from_prunes_collapsed_descendants_and_ignores_empty_subtrees() {
+        let config = YamlValue::Map(BTreeMap::from([
+            ("name".to_owned(), YamlValue::Str("spring".to_owned())),
+            (
+                "plugins".to_owned(),
+                YamlValue::Map(BTreeMap::from([("env".to_owned(), YamlValue::Null)])),
+            ),
+        ]));
+        let origins = BTreeMap::from([
+            (
+                key_path(&["name"]),
+                Origin {
+                    source: "plan: test.yaml".to_owned(),
+                    rank: 1,
+                },
+            ),
+            (
+                key_path(&["plugins", "env", "variables"]),
+                Origin {
+                    source: "defaults: config/defaults.yaml".to_owned(),
+                    rank: 0,
+                },
+            ),
+            (
+                key_path(&["plugins", "env"]),
+                Origin {
+                    source: "auth".to_owned(),
+                    rank: 2,
+                },
+            ),
+        ]);
+        let plan = EffectivePlan { config, origins };
+
+        // Empty or non-mapping subtrees must not wipe unrelated provenance.
+        let untouched = plan
+            .clone()
+            .with_provenance_from(&YamlValue::Null, |_| Some("should-not-apply".to_owned()))
+            .with_provenance_from(&YamlValue::Map(BTreeMap::new()), |_| {
+                Some("should-not-apply".to_owned())
+            });
+        assert_eq!(untouched.origin_for(&["name"]), Some("plan: test.yaml"));
+        assert_eq!(untouched.origin_for(&["plugins", "env"]), Some("auth"));
+
+        // Collapsing `plugins.env` to `null` replaces its label and prunes stale children.
+        let subtree = YamlValue::Map(BTreeMap::from([(
+            "plugins".to_owned(),
+            YamlValue::Map(BTreeMap::from([("env".to_owned(), YamlValue::Null)])),
+        )]));
+        let updated = untouched.with_provenance_from(&subtree, |dotted| match dotted {
+            "plugins.env" => Some("user: config.yaml".to_owned()),
+            _ => None,
+        });
+        assert_eq!(updated.origin_for(&["name"]), Some("plan: test.yaml"));
+        assert_eq!(
+            updated.origin_for(&["plugins", "env"]),
+            Some("user: config.yaml")
+        );
+        assert!(
+            !updated
+                .origins
+                .contains_key(&key_path(&["plugins", "env", "variables"])),
+            "stale child origin should be pruned: {:?}",
+            updated.origins
+        );
+    }
+
+    #[test]
+    fn show_config_sanitizes_yaml_line_breaks_in_provenance_comments() {
+        let config = YamlValue::Map(BTreeMap::from([(
+            "name".to_owned(),
+            YamlValue::Str("spring".to_owned()),
+        )]));
+        let origins = BTreeMap::from([(
+            key_path(&["name"]),
+            Origin {
+                source: "plan: line1\nline2\rline3\u{2028}line4".to_owned(),
+                rank: 1,
+            },
+        )]);
+        let plan = EffectivePlan { config, origins };
+
+        let rendered = plan.show_config();
+        assert_eq!(rendered, "name: spring  # plan: line1 line2 line3 line4\n");
+        assert!(
+            parse_yaml(&rendered).is_ok(),
+            "rendered YAML must remain valid: {rendered:?}"
+        );
+    }
 }
