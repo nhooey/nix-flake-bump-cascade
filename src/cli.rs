@@ -1430,7 +1430,7 @@ fn run_with_notice_sink<W: Write>(
                         explicit_cfg.as_deref(),
                         &global.set,
                     ) {
-                        Ok(auth_cfg) => match serde_yaml_ng::to_string(&auth_cfg) {
+                        Ok(loaded) => match loaded.render_annotated_yaml() {
                             Ok(yaml) => CliOutput {
                                 exit_code: 0,
                                 stdout: yaml,

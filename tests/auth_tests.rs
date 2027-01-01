@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use nix_flake_bump_cascade::{journal, plan_files, state_folder, steps};
+use nix_flake_bump_cascade::{journal, plan, plan_files, state_folder, steps};
 use tempfile::TempDir;
 
 const SECRETSPEC_GITHUB_TOKEN_TOML: &str =
@@ -24,8 +24,12 @@ const NIX_STUB_SH: &str = include_str!("fixtures/auth/nix-stub.sh");
 const GIT_MARSHAL_STUB_SH: &str = include_str!("fixtures/auth/git-marshal-stub.sh");
 const LEAF_FLAKE_LOCK: &str = include_str!("fixtures/auth/leaf-flake.lock");
 const EMPTY_USER_CONFIG_YAML: &str = include_str!("fixtures/auth/empty-user-config.yaml");
+const USER_CONFIG_YAML: &str = include_str!("fixtures/auth/user-config.yaml");
+const PLAN_SAFE_AUTH_OVERRIDE_YAML: &str =
+    include_str!("fixtures/auth/plan-safe-auth-override.yaml");
 const PLAN_TRUST_VIOLATION_SNIPPET: &str =
     include_str!("fixtures/auth/plan-trust-violation-snippet.yaml");
+const USER_DISABLE_ENV_YAML: &str = include_str!("fixtures/auth/user-disable-env.yaml");
 
 fn setup_plan_and_snapshot(root: &Path) -> (String, String) {
     let (plan_path, leaf_checkout, consumer_checkout) = live_plan::setup_live_cli_plan(root);
@@ -439,7 +443,7 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         nix_flake_bump_cascade::plan_files::DEFAULTS_TEXT
     );
 
-    // 2. Empty / comment-only user config.yaml yields valid defaults.
+    // 2. Empty / comment-only user config.yaml yields valid defaults with `# defaults` provenance.
     common::write_text(&user_cfg_path, EMPTY_USER_CONFIG_YAML);
     let empty_user_out = common::run_cli(&["config", "show"], root, &home, &base_env);
     assert_eq!(
@@ -447,14 +451,25 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         "stderr: {}",
         empty_user_out.stderr
     );
-    assert!(empty_user_out.stdout.contains("file: null"));
-    assert!(empty_user_out.stdout.contains("standard: default"));
+    assert!(empty_user_out.stdout.contains("file: null  # defaults"));
+    assert!(
+        empty_user_out
+            .stdout
+            .contains("standard: default  # defaults")
+    );
+    assert!(
+        empty_user_out
+            .stdout
+            .contains("variables: [GH_TOKEN, GITHUB_TOKEN]  # defaults")
+    );
+    assert!(
+        empty_user_out
+            .stdout
+            .contains("preflight: [secretspec]  # defaults")
+    );
 
     // 3. Sparse user YAML overrides file and standard profile; secret stays default.
-    common::write_text(
-        &user_cfg_path,
-        include_str!("fixtures/auth/user-config.yaml"),
-    );
+    common::write_text(&user_cfg_path, USER_CONFIG_YAML);
     let check_out = common::run_cli(
         &["config", "check", "--config", &user_cfg_str],
         root,
@@ -470,9 +485,25 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         &base_env,
     );
     assert_eq!(user_out.exit_code, 0, "stderr: {}", user_out.stderr);
-    assert!(user_out.stdout.contains("file: ~/user.toml"));
-    assert!(user_out.stdout.contains("standard: user-prof"));
-    assert!(user_out.stdout.contains("secret: GITHUB_TOKEN"));
+    assert!(
+        user_out
+            .stdout
+            .contains(&format!("file: ~/user.toml  # user: {user_cfg_str}")),
+        "stdout:\n{}",
+        user_out.stdout
+    );
+    assert!(
+        user_out
+            .stdout
+            .contains(&format!("standard: user-prof  # user: {user_cfg_str}")),
+        "stdout:\n{}",
+        user_out.stdout
+    );
+    assert!(
+        user_out.stdout.contains("secret: GITHUB_TOKEN  # defaults"),
+        "stdout:\n{}",
+        user_out.stdout
+    );
 
     // 4. Plan trust-boundary rejects `plugins.secretspec.file` and `capabilities.*` in plan YAML.
     let (plan_path, _) = setup_plan_and_snapshot(root);
@@ -518,8 +549,20 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         &env_with_override,
     );
     assert_eq!(layered_out.exit_code, 0, "stderr: {}", layered_out.stderr);
-    assert!(layered_out.stdout.contains("standard: env-prof"));
-    assert!(layered_out.stdout.contains("secret: CLI_TOKEN"));
+    assert!(
+        layered_out.stdout.contains(
+            "standard: env-prof  # env: NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD"
+        ),
+        "stdout:\n{}",
+        layered_out.stdout
+    );
+    assert!(
+        layered_out
+            .stdout
+            .contains("secret: CLI_TOKEN  # cli: --set"),
+        "stdout:\n{}",
+        layered_out.stdout
+    );
     assert!(!layered_out.stdout.contains("IGNORED_CROSS_TOOL_SECRET"));
 
     // 6. Live `plan` uses SecretSpec file & profile from XDG user config.yaml.
@@ -588,5 +631,141 @@ fn xdg_user_yaml_config_precedence_trust_boundary_and_cli_override() {
         bad_out.stderr.contains("profil"),
         "stderr: {}",
         bad_out.stderr
+    );
+}
+
+#[test]
+fn config_show_with_plan_preserves_layered_provenance_for_plan_and_auth() {
+    let Some(dir) = TempDir::new().ok() else {
+        return;
+    };
+    let root = dir.path();
+    let home = root.join("home");
+    let xdg_config = root.join("xdg-config");
+    let app_config_dir = xdg_config.join("nix-flake-bump-cascade");
+    assert!(fs::create_dir_all(&home).is_ok());
+    assert!(fs::create_dir_all(&app_config_dir).is_ok());
+
+    let user_cfg_path = app_config_dir.join("config.yaml");
+    let user_cfg_str = user_cfg_path.to_string_lossy().into_owned();
+    common::write_text(&user_cfg_path, USER_CONFIG_YAML);
+
+    let (base_plan_path, _) = setup_plan_and_snapshot(root);
+    let plan_with_auth_path = root.join("plan-with-safe-auth.yaml");
+    let plan_with_auth_yaml = format!(
+        "{}\n{PLAN_SAFE_AUTH_OVERRIDE_YAML}",
+        fs::read_to_string(&base_plan_path).unwrap_or_default()
+    );
+    common::write_text(&plan_with_auth_path, &plan_with_auth_yaml);
+    let plan_str = plan_with_auth_path.to_string_lossy().into_owned();
+
+    let env = BTreeMap::from([
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            xdg_config.to_string_lossy().into_owned(),
+        ),
+        (
+            "NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD".to_owned(),
+            "env-prof".to_owned(),
+        ),
+    ]);
+
+    let show_out = common::run_cli(
+        &[
+            "--set",
+            "plugins.secretspec.secret=CLI_TOKEN",
+            "config",
+            "show",
+            "--config",
+            &user_cfg_str,
+            "--plan",
+            &plan_str,
+        ],
+        root,
+        &home,
+        &env,
+    );
+    assert_eq!(show_out.exit_code, 0, "stderr: {}", show_out.stderr);
+    assert!(
+        plan::parse_yaml(&show_out.stdout).is_ok(),
+        "annotated config show --plan output must parse as YAML:\n{}",
+        show_out.stdout
+    );
+    for expected in [
+        format!("name: live-cli  # plan: {plan_str}"),
+        "updates: 4  # defaults: config/defaults.yaml".to_owned(),
+        "variables: [GH_TOKEN, GITHUB_TOKEN]  # defaults".to_owned(),
+        "preflight: [secretspec]  # defaults".to_owned(),
+        format!("file: ~/user.toml  # user: {user_cfg_str}"),
+        format!("merge: plan-merge-prof  # plan: {plan_str}"),
+        "standard: env-prof  # env: NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD"
+            .to_owned(),
+        "secret: CLI_TOKEN  # cli: --set".to_owned(),
+    ] {
+        assert!(
+            show_out.stdout.contains(&expected),
+            "missing {expected:?} in stdout:\n{}",
+            show_out.stdout
+        );
+    }
+
+    // Null-unsetting a default plugin in sparse user YAML works with user provenance.
+    let disable_env_path = root.join("disable-env.yaml");
+    let disable_env_str = disable_env_path.to_string_lossy().into_owned();
+    common::write_text(&disable_env_path, USER_DISABLE_ENV_YAML);
+    let plain_env = BTreeMap::from([(
+        "XDG_CONFIG_HOME".to_owned(),
+        xdg_config.to_string_lossy().into_owned(),
+    )]);
+
+    let show_no_env = common::run_cli(
+        &["config", "show", "--config", &disable_env_str],
+        root,
+        &home,
+        &plain_env,
+    );
+    assert_eq!(show_no_env.exit_code, 0, "stderr: {}", show_no_env.stderr);
+    assert!(
+        show_no_env
+            .stdout
+            .contains(&format!("env: null  # user: {disable_env_str}")),
+        "stdout:\n{}",
+        show_no_env.stdout
+    );
+
+    let show_plan_no_env = common::run_cli(
+        &[
+            "config",
+            "show",
+            "--config",
+            &disable_env_str,
+            "--plan",
+            &base_plan_path,
+        ],
+        root,
+        &home,
+        &plain_env,
+    );
+    assert_eq!(
+        show_plan_no_env.exit_code, 0,
+        "stderr: {}",
+        show_plan_no_env.stderr
+    );
+    assert!(
+        show_plan_no_env
+            .stdout
+            .contains(&format!("env: null  # user: {disable_env_str}")),
+        "stdout:\n{}",
+        show_plan_no_env.stdout
+    );
+    assert!(
+        !show_plan_no_env.stdout.contains("variables:"),
+        "pruned plugins.env subtree must not render stale child keys:\n{}",
+        show_plan_no_env.stdout
+    );
+    assert!(
+        plan::parse_yaml(&show_plan_no_env.stdout).is_ok(),
+        "annotated config show --plan output with plugins.env=null must remain valid YAML:\n{}",
+        show_plan_no_env.stdout
     );
 }

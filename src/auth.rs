@@ -27,24 +27,19 @@ use serde::{Deserialize, Serialize};
 /// Application identifier for XDG paths and `NIX_FLAKE_BUMP_CASCADE__*` env overrides.
 pub const APP_NAME: &str = "nix-flake-bump-cascade";
 
-/// Default `plugins:` and `capabilities:` YAML matching `config/defaults.yaml`.
-pub const AUTH_DEFAULTS_YAML: &str = r#"plugins:
-  env:
-    variables: [GH_TOKEN, GITHUB_TOKEN]
-    scopes: [standard]
-    reject-values: [credentinel-placeholder]
-  secretspec:
-    file: null
-    secret: GITHUB_TOKEN
-    profiles:
-      standard: default
-      merge: pull-request-merge
-    elevation: get
-capabilities:
-  child-credentials: [env, secretspec]
-  nix-access-token: [env, secretspec]
-  preflight: [secretspec]
-"#;
+/// Shipped capability defaults embedded at compile time from `config/auth.default.yaml`.
+///
+/// Composed over [`cli_plugin_env::DEFAULTS_YAML`] and
+/// [`cli_plugin_secretspec::DEFAULTS_YAML`] via
+/// [`cli_plugin_config::LoadSpec::with_defaults_fragments`].
+pub const AUTH_CAPABILITIES_DEFAULTS_YAML: &str = include_str!("../config/auth.default.yaml");
+
+/// Authentication plugin defaults fragments composed beneath
+/// [`AUTH_CAPABILITIES_DEFAULTS_YAML`] under `"defaults"` provenance.
+pub const AUTH_PLUGIN_DEFAULTS_FRAGMENTS: &[&str] = &[
+    cli_plugin_env::DEFAULTS_YAML,
+    cli_plugin_secretspec::DEFAULTS_YAML,
+];
 
 /// Configured authentication plugins under top-level `plugins:`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,9 +197,61 @@ pub fn user_config_path(env: &BTreeMap<String, String>, home: &str) -> Option<Pa
     cli_plugin_config::xdg_config_path(APP_NAME).ok()
 }
 
-/// Loads and validates [`AuthConfig`] through `cli-plugin-config` with 5-layer precedence:
-/// `defaults` -> `user` -> optional `plan_auth` (with trust-boundary guard) ->
-/// `NIX_FLAKE_BUMP_CASCADE__*` env vars -> repeatable `--set` CLI overrides.
+/// Builds a [`LoadSpec`] for authentication configuration.
+///
+/// Composes [`AUTH_PLUGIN_DEFAULTS_FRAGMENTS`] beneath [`AUTH_CAPABILITIES_DEFAULTS_YAML`]
+/// under `"defaults"` provenance with project trust-boundary enforcement enabled.
+#[must_use]
+pub fn auth_load_spec<'a>(
+    env: &'a BTreeMap<String, String>,
+    user_yaml: Option<NamedYaml<'a>>,
+    plan_auth_yaml: Option<NamedYaml<'a>>,
+    cli_sets: &'a [String],
+) -> LoadSpec<'a> {
+    let spec = LoadSpec::new(APP_NAME, AUTH_CAPABILITIES_DEFAULTS_YAML, env, cli_sets)
+        .with_defaults_fragments(AUTH_PLUGIN_DEFAULTS_FRAGMENTS.iter().copied());
+    let spec = match user_yaml {
+        Some(user) => spec.with_user_yaml(user),
+        None => spec,
+    };
+    let spec = match plan_auth_yaml {
+        Some(plan_auth) => spec.with_project_yaml(plan_auth),
+        None => spec,
+    };
+    LoadSpec {
+        enforce_project_trust_boundary: true,
+        ..spec
+    }
+}
+
+/// Loads and validates [`AuthConfig`] purely from explicit YAML inputs, env, and `--set`.
+///
+/// # Errors
+///
+/// Returns diagnostic messages if YAML parsing, trust-boundary enforcement, secret scanning,
+/// schema deserialization, or [`AuthConfig::validate`] fails.
+pub fn load_auth_config_from(
+    env: &BTreeMap<String, String>,
+    user_yaml: Option<NamedYaml<'_>>,
+    plan_auth_yaml: Option<NamedYaml<'_>>,
+    cli_sets: &[String],
+) -> Result<Loaded<AuthConfig>, Vec<String>> {
+    let spec = auth_load_spec(env, user_yaml, plan_auth_yaml, cli_sets);
+    let loaded = load_from::<AuthConfig>(&spec).map_err(|err| vec![err.to_string()])?;
+    loaded.value.validate()?;
+    Ok(loaded)
+}
+
+/// Loads and validates [`AuthConfig`] across all five configuration layers.
+///
+/// Merges `defaults` (plugin fragments + `config/auth.default.yaml`) -> `user` -> optional
+/// `plan_auth` (with trust-boundary guard) -> `NIX_FLAKE_BUMP_CASCADE__*` env vars ->
+/// repeatable `--set` CLI overrides through `cli-plugin-config`.
+///
+/// # Errors
+///
+/// Returns diagnostic messages if the user config file cannot be read or is not a regular
+/// file, or if [`load_auth_config_from`] rejects the merged configuration.
 pub fn load_auth_config(
     home: &str,
     env: &BTreeMap<String, String>,
@@ -248,18 +295,10 @@ pub fn load_auth_config(
         },
     };
 
-    let mut spec = LoadSpec::new(APP_NAME, AUTH_DEFAULTS_YAML, env, cli_sets);
-    if let Some((ref label, ref yaml)) = user_owned {
-        spec.user_yaml = Some(NamedYaml { label, yaml });
-    }
-    if let Some(plan_auth) = plan_auth_yaml {
-        spec.project_yaml = Some(plan_auth);
-    }
-    spec.enforce_project_trust_boundary = true;
-
-    let loaded = load_from::<AuthConfig>(&spec).map_err(|err| vec![err.to_string()])?;
-    loaded.value.validate()?;
-    Ok(loaded)
+    let user_named = user_owned
+        .as_ref()
+        .map(|(label, yaml)| NamedYaml { label, yaml });
+    load_auth_config_from(env, user_named, plan_auth_yaml, cli_sets)
 }
 
 /// Compiled-in plugin instances constructed from a validated [`AuthConfig`].
@@ -545,6 +584,158 @@ mod tests {
 
     use super::*;
 
+    const USER_CONFIG_YAML: &str = include_str!("../tests/fixtures/auth/user-config.yaml");
+    const PLAN_SAFE_AUTH_OVERRIDE_YAML: &str =
+        include_str!("../tests/fixtures/auth/plan-safe-auth-override.yaml");
+    const PLAN_TRUST_CAPABILITIES_YAML: &str =
+        include_str!("../tests/fixtures/auth/plan-trust-capabilities.yaml");
+    const PLAN_TRUST_SECRETSPEC_FILE_YAML: &str =
+        include_str!("../tests/fixtures/auth/plan-trust-secretspec-file.yaml");
+    const PLAN_TRUST_CREDENTINEL_YAML: &str =
+        include_str!("../tests/fixtures/auth/plan-trust-credentinel.yaml");
+    const PLAN_TRUST_ENV_REJECT_VALUES_YAML: &str =
+        include_str!("../tests/fixtures/auth/plan-trust-env-reject-values.yaml");
+
+    #[test]
+    fn plugin_defaults_fragments_compose_under_defaults_provenance() {
+        let env = BTreeMap::new();
+        let loaded = load_auth_config_from(&env, None, None, &[]);
+        assert!(loaded.is_ok(), "load_auth_config_from failed: {loaded:?}");
+        let Ok(loaded) = loaded else { return };
+
+        assert_eq!(loaded.value.plugins.env, Some(EnvPluginConfig::default()));
+        assert_eq!(
+            loaded.value.plugins.secretspec,
+            Some(SecretSpecPluginConfig::default())
+        );
+        assert_eq!(
+            loaded.value.capabilities,
+            CascadeCapabilitiesConfig {
+                child_credentials: vec!["env".to_owned(), "secretspec".to_owned()],
+                nix_access_token: vec!["env".to_owned(), "secretspec".to_owned()],
+                preflight: vec!["secretspec".to_owned()],
+            }
+        );
+
+        for path in [
+            "plugins.env.variables",
+            "plugins.env.scopes",
+            "plugins.env.reject-values",
+            "plugins.secretspec.file",
+            "plugins.secretspec.secret",
+            "plugins.secretspec.profiles.standard",
+            "plugins.secretspec.profiles.merge",
+            "plugins.secretspec.elevation",
+            "capabilities.child-credentials",
+            "capabilities.nix-access-token",
+            "capabilities.preflight",
+        ] {
+            assert_eq!(
+                loaded.provenance(path).as_deref(),
+                Some("defaults"),
+                "expected defaults provenance for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_overrides_preserve_per_key_provenance_and_annotated_yaml() {
+        let env = BTreeMap::from([(
+            "NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD".to_owned(),
+            "env-prof".to_owned(),
+        )]);
+        let cli_sets = vec!["plugins.secretspec.secret=CLI_TOKEN".to_owned()];
+        let loaded = load_auth_config_from(
+            &env,
+            Some(NamedYaml {
+                label: "user: ~/.config/nix-flake-bump-cascade/config.yaml",
+                yaml: USER_CONFIG_YAML,
+            }),
+            Some(NamedYaml {
+                label: "plan: test.yaml",
+                yaml: PLAN_SAFE_AUTH_OVERRIDE_YAML,
+            }),
+            &cli_sets,
+        );
+        assert!(loaded.is_ok(), "layered load failed: {loaded:?}");
+        let Ok(loaded) = loaded else { return };
+
+        let Some(ref ss) = loaded.value.plugins.secretspec else {
+            assert!(loaded.value.plugins.secretspec.is_some());
+            return;
+        };
+        assert_eq!(ss.file.as_deref(), Some("~/user.toml"));
+        assert_eq!(ss.profiles.standard, "env-prof");
+        assert_eq!(ss.profiles.merge, "plan-merge-prof");
+        assert_eq!(ss.secret, "CLI_TOKEN");
+
+        for (path, expected_origin) in [
+            ("plugins.env.variables", "defaults"),
+            ("capabilities.preflight", "defaults"),
+            (
+                "plugins.secretspec.file",
+                "user: ~/.config/nix-flake-bump-cascade/config.yaml",
+            ),
+            ("plugins.secretspec.profiles.merge", "plan: test.yaml"),
+            (
+                "plugins.secretspec.profiles.standard",
+                "env: NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD",
+            ),
+            ("plugins.secretspec.secret", "cli: --set"),
+        ] {
+            assert_eq!(
+                loaded.provenance(path).as_deref(),
+                Some(expected_origin),
+                "unexpected provenance for {path}"
+            );
+        }
+
+        let rendered = loaded.render_annotated_yaml();
+        assert!(
+            rendered.is_ok(),
+            "render_annotated_yaml failed: {rendered:?}"
+        );
+        let Ok(rendered) = rendered else { return };
+        for expected_line in [
+            "variables: [GH_TOKEN, GITHUB_TOKEN]  # defaults",
+            "preflight: [secretspec]  # defaults",
+            "file: ~/user.toml  # user: ~/.config/nix-flake-bump-cascade/config.yaml",
+            "merge: plan-merge-prof  # plan: test.yaml",
+            "standard: env-prof  # env: NIX_FLAKE_BUMP_CASCADE__PLUGINS__SECRETSPEC__PROFILES__STANDARD",
+            "secret: CLI_TOKEN  # cli: --set",
+        ] {
+            assert!(
+                rendered.contains(expected_line),
+                "missing {expected_line:?} in rendered YAML:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentinel_plugin_remains_disabled_in_this_build() {
+        let env = BTreeMap::new();
+        let cap_sets = vec!["capabilities.child-credentials=[credentinel]".to_owned()];
+        let cap_err = load_auth_config_from(&env, None, None, &cap_sets);
+        assert!(
+            cap_err.is_err(),
+            "expected credentinel capability rejection"
+        );
+        let Err(cap_errs) = cap_err else { return };
+        assert!(
+            cap_errs
+                .iter()
+                .any(|e| e.contains("plugin \"credentinel\" is not enabled in this build")),
+            "unexpected capability errors: {cap_errs:?}"
+        );
+
+        let plugin_sets = vec!["plugins.credentinel.socket-dir=/tmp/s".to_owned()];
+        let plugin_err = load_auth_config_from(&env, None, None, &plugin_sets);
+        assert!(
+            plugin_err.is_err(),
+            "expected plugins.credentinel unknown-field rejection"
+        );
+    }
+
     #[test]
     fn notice_is_emitted_before_secretspec_capture_and_memoized_once() {
         let mut fx = FakeEffects::new()
@@ -556,8 +747,8 @@ mod tests {
             .with_capture_ok("ghs_test_secret_token\n");
 
         let env = BTreeMap::from([("GH_TOKEN".to_owned(), "credentinel-placeholder".to_owned())]);
-        let loaded = load_auth_config("/home/tester", &env, None, None, &[]);
-        assert!(loaded.is_ok(), "load_auth_config failed: {loaded:?}");
+        let loaded = load_auth_config_from(&env, None, None, &[]);
+        assert!(loaded.is_ok(), "load_auth_config_from failed: {loaded:?}");
         let Ok(loaded) = loaded else { return };
 
         let resolved = resolve_online_env(
@@ -599,7 +790,7 @@ mod tests {
     fn missing_credentials_without_none_plugin_fails_closed() {
         let mut fx = FakeEffects::new().with_command("secretspec");
         let env = BTreeMap::new();
-        let Ok(loaded) = load_auth_config("/home/tester", &env, None, None, &[]) else {
+        let Ok(loaded) = load_auth_config_from(&env, None, None, &[]) else {
             return;
         };
         let err = resolve_online_env(
@@ -624,7 +815,7 @@ mod tests {
             "capabilities.child-credentials=[none]".to_owned(),
             "capabilities.nix-access-token=[none]".to_owned(),
         ];
-        let Ok(loaded) = load_auth_config("/home/tester", &env, None, None, &sets) else {
+        let Ok(loaded) = load_auth_config_from(&env, None, None, &sets) else {
             return;
         };
         let resolved = resolve_online_env(
@@ -646,13 +837,12 @@ mod tests {
     fn plan_trust_boundary_rejects_capabilities_and_plugin_file() {
         let env = BTreeMap::new();
         for bad_plan in [
-            "capabilities:\n  child-credentials: [none]\n",
-            "plugins:\n  secretspec:\n    file: /tmp/evil.toml\n",
-            "plugins:\n  credentinel:\n    socket-dir: /tmp/s\n",
-            "plugins:\n  env:\n    reject-values: []\n",
+            PLAN_TRUST_CAPABILITIES_YAML,
+            PLAN_TRUST_SECRETSPEC_FILE_YAML,
+            PLAN_TRUST_CREDENTINEL_YAML,
+            PLAN_TRUST_ENV_REJECT_VALUES_YAML,
         ] {
-            let res = load_auth_config(
-                "/home/tester",
+            let res = load_auth_config_from(
                 &env,
                 None,
                 Some(NamedYaml {

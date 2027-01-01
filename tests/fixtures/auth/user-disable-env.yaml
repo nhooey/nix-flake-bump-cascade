@@ -1,0 +1,5 @@
+plugins:
+  env: null
+capabilities:
+  child-credentials: [secretspec]
+  nix-access-token: [secretspec]
